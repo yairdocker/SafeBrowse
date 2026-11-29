@@ -5,7 +5,7 @@ import contextlib
 import io
 import ipaddress
 import json
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import subprocess
 import sys
@@ -17,6 +17,12 @@ if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 import pin  # the image inventory
 import vpn  # the generated firewall rules; nothing here reads a WireGuard configuration
+import windows_support  # wording commands the way Windows runs them, and where docker is started from
+
+WINDOWS = sys.platform == "win32"
+# Docker Desktop on Windows (4.99, WSL 2 backend) reports a bind mount's source as the absolute Windows path
+# it was given, for example C:\Users\me\SafeBrowse\.runtime\vpn\<session>\wg0.conf.
+WINDOWS_SOURCE = re.compile(r"[A-Za-z]:[\\/][^\x00]*")
 BROWSER = "safebrowse"
 GATEWAY = "safebrowse-gw"
 NETWORK = "safebrowse_sandbox"
@@ -67,13 +73,24 @@ class Runtime(NamedTuple):
     external_name: str = "example.com"
     # An address outside every local network, used only to ask the kernel which route it would take.
     route_probe: str = "198.51.100.1"
+    # The checkout whose generated files the session's containers must mount.
+    root: Path = ROOT
 
 
 DEFAULT = Runtime()
 
 
 def run(*args, input=None, timeout=30):
-    return subprocess.run(args, input=input, text=True, capture_output=True, timeout=timeout)
+    """Run one host command. Input goes in as UTF-8 bytes and output is decoded as UTF-8, explicitly,
+    so a Windows console code page never changes what is sent or read. Without input, stdin is empty.
+    A program named without a directory (docker) is started from windows_support.host_executable's
+    path for it, which on Windows is never the current directory's."""
+    data = input.encode("utf-8") if isinstance(input, str) else input
+    args = (windows_support.host_executable(args[0]), *args[1:])
+    result = subprocess.run(args, input=data, stdin=None if data is not None else subprocess.DEVNULL,
+                            capture_output=True, timeout=timeout)
+    return subprocess.CompletedProcess(result.args, result.returncode, result.stdout.decode("utf-8", "replace"),
+                                       result.stderr.decode("utf-8", "replace"))
 
 
 def docker_json(*args):
@@ -129,7 +146,8 @@ class Report:
         self.counts[state] += 1
         # One result is one line. Anything unprintable is replaced, so no text that reaches a
         # message can move the cursor, start a new line or imitate another result.
-        print(f"  {state}  " + "".join(character if character.isprintable() else "?" for character in str(message)))
+        line = "".join(character if character.isprintable() else "?" for character in str(message))
+        print(f"  {state}  " + (windows_support.native_command_text(line) if WINDOWS else line))
 
     def check(self, condition, message):
         self.emit("PASS" if condition else "FAIL", message)
@@ -548,7 +566,7 @@ def check_browser(report, config=DEFAULT):
             report.emit("INCONCLUSIVE" if None in separated else "PASS" if all(separated) else "FAIL",
                         "observed Firefox content processes run in their own user namespaces")
     policy = execute("cat", "/etc/firefox/policies/policies.json", config=config)
-    expected = json.loads(config.policy_path.read_text())
+    expected = json.loads(config.policy_path.read_text(encoding="utf-8"))
     report.check(probe_json(policy, dict) == expected,
                  "deployed policy JSON matches repository (check about:policies for application/errors)")
     addons = probe_json(run_probe(PROFILE_PROBE, config=config), list) or []
@@ -577,7 +595,7 @@ def check_pins(report):
         report.check(reference is not None, f"{repo} uses an explicit digest")
     report.check(not unlisted, "no recognised image reference is outside the pinned set" +
                  (f" (found {', '.join(unlisted)})" if unlisted else ""))
-    recorded = [line for line in (ROOT / "PINS.txt").read_text().splitlines() if line and not line.startswith("#")]
+    recorded = [line for line in (ROOT / "PINS.txt").read_text(encoding="utf-8").splitlines() if line and not line.startswith("#")]
     report.check(None not in pinned.values() and sorted(recorded) == sorted(pinned.values()),
                  "PINS.txt agrees with all image references")
 
@@ -875,6 +893,27 @@ def check_firewall(report, rules, rules6, subnet):
                      "IPv6 is dropped by default in the VPN namespace and accepts no new inbound traffic")
 
 
+def desktop_host_path(source):
+    """The Windows host path of a Docker Desktop bind source, or None when it is not an absolute drive path."""
+    return PureWindowsPath(source) if WINDOWS_SOURCE.fullmatch(source or "") else None
+
+
+def desktop_sources_match(mounts, root, session):
+    """On a Windows host every bind source must be exactly the expected file of this checkout.
+
+    The suffix checks above hold on every platform. Here the whole source path must
+    also be this checkout's own file, compared as Windows compares paths (ignoring
+    case and the separator); a relative, UNC or Linux-side path, or a path with
+    `..` in it, does not match and the check fails.
+    """
+    expected = {"/gluetun/auth/config.toml": PureWindowsPath(root, "security", "gluetun-auth.toml")}
+    for destination, name in VPN_MOUNTS.items():
+        if name != "gluetun-auth.toml":
+            expected[destination] = PureWindowsPath(root, ".runtime", "vpn", session, name)
+    found = {mount.get("Destination"): desktop_host_path(mount.get("Source")) for mount in mounts}
+    return set(found) == set(expected) and all(found[key] == path for key, path in expected.items())
+
+
 def check_vpn_topology(report, browser, gateway, tunnel, session, config=DEFAULT):
     """VPN mode: Squid lives in the VPN container's namespace, whose only way out is the tunnel."""
     host = tunnel["HostConfig"]
@@ -906,7 +945,8 @@ def check_vpn_topology(report, browser, gateway, tunnel, session, config=DEFAULT
     report.check(set(sources) == set(VPN_MOUNTS) and len(mounts) == len(VPN_MOUNTS)
                  and all(mount.get("Type") == "bind" and mount.get("RW") is False for mount in mounts)
                  and all(sources[destination].name == VPN_MOUNTS[destination] for destination in VPN_MOUNTS)
-                 and all(sources[destination].parts[-4:-1] == (".runtime", "vpn", session) for destination in generated),
+                 and all(sources[destination].parts[-4:-1] == (".runtime", "vpn", session) for destination in generated)
+                 and (not WINDOWS or desktop_sources_match(mounts, config.root, session)),
                  "VPN container mounts only its three read-only files, the generated ones from this session's private directory")
 
     result = run("docker", "exec", config.vpn, "sh", "-c", VPN_PROBE, "probe", config.route_probe)
@@ -1040,6 +1080,7 @@ if __name__ == "__main__":
         from network import STATE, current
         subnet = str(current()) if STATE.exists() or STATE.is_symlink() else "172.28.0.0/24"
     except (OSError, ValueError, RuntimeError):
-        print("  INCONCLUSIVE  selected sandbox subnet is unavailable; run ./run.sh first", file=sys.stderr)
+        message = "  INCONCLUSIVE  selected sandbox subnet is unavailable; run ./run.sh first"
+        print(windows_support.native_command_text(message) if WINDOWS else message, file=sys.stderr)
         sys.exit(2)
     sys.exit(main(DEFAULT._replace(subnet=subnet), wait_browser=30 if args.wait_browser else 0))

@@ -18,7 +18,8 @@ Measurements below refer to macOS with Docker Desktop unless a Linux host is nam
 | GitHub-hosted `ubuntu-24.04`, Ubuntu 24.04.5 LTS, x86_64, kernel 7.0.0-1017-azure, Docker Engine 28.0.4, Compose 2.38.2 | **Passed on 2026-11-21** | Offline tests on Python 3.12.16 and 3.14.10, both direct-mode suites, the controlled-peer VPN suite and the host baseline passed. [Hosted run](#the-hosted-runner-run) |
 | Other amd64 hosts | **NOT VERIFIED** | The recorded amd64 measurements cover the stock guest and the hosted Ubuntu runner listed above. |
 | Rootless Docker; launching as root or with `sudo` | Refused | See *Unsupported configurations*. |
-| Windows, WSL2, other Linux distributions, SELinux hosts | Outside this phase | Not tested. On a Linux daemon without AppArmor the verifier reports an inconclusive result. |
+| Windows 11 x64, Docker Desktop with WSL 2 backend | Provisional | Earlier candidates ran on one machine. [Windows results and verification](WINDOWS_WORK.md) |
+| Running from inside WSL 2, other Linux distributions, SELinux hosts | Outside this phase | Untested configurations. On a Linux daemon without AppArmor the verifier reports an inconclusive result. |
 
 ## Stock Ubuntu 24.04 arm64
 
@@ -480,9 +481,10 @@ left as installed, and recorded here with the output of
    profile and the user-namespace settings are written into the table at the
    top of this file.
 
-**Passed on stock Ubuntu 24.04 arm64 and x86_64.** Both installations also
-passed `python3 tests/integration_vpn.py` against the controlled WireGuard
-peer. Real Mullvad operation remains unverified.
+**Passed on stock Ubuntu 24.04 arm64 and x86_64** on the revisions recorded
+above. Both installations also passed the controlled-peer VPN suite. Rerun the
+same checks on the Windows integration candidate before counting that
+revision as verified. [Live Mullvad verification](VPN_SECURITY.md#live-mullvad-verification)
 [Stock arm64 results](#stock-ubuntu-2404-arm64) · [Stock x86_64 results](#stock-ubuntu-2404-x86_64)
 
 ## Sources

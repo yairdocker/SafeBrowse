@@ -29,6 +29,9 @@ import stat
 import subprocess
 import sys
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"))
+import windows_support  # noqa: E402  (where docker is started from; harmless to import on other platforms)
+
 DOCKER_VERSION = ('{"client": {{json .Client.Version}}, "server": {{json .Server.Version}}, "os": {{json .Server.Os}}, '
                   '"arch": {{json .Server.Arch}}, "kernel": {{json .Server.KernelVersion}}}')
 DOCKER_INFO = ('{"system": {{json .OperatingSystem}}, "security": {{json .SecurityOptions}}, '
@@ -46,7 +49,8 @@ SETTINGS = ("/proc/sys/kernel/apparmor_restrict_unprivileged_userns", "/proc/sys
 def docker(env, *args):
     """One read-only Docker CLI query, in the given environment, bounded by a timeout."""
     try:
-        result = subprocess.run(("docker",) + args, capture_output=True, text=True, timeout=30, env=env)
+        result = subprocess.run((windows_support.host_executable("docker"),) + args, capture_output=True, text=True,
+                                timeout=30, env=env)
     except (OSError, subprocess.SubprocessError):
         return None
     return result.stdout.strip() if result.returncode == 0 else None

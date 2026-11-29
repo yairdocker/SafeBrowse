@@ -17,7 +17,9 @@ you open at `https://127.0.0.1:3011/`. Audio works, so video plays with sound.
 Supported on **macOS + Docker Desktop (Apple Silicon)** and on the tested
 **stock Ubuntu 24.04 arm64 and x86_64** configurations with rootful Docker.
 Direct and VPN mode passed on both stock guests and on GitHub-hosted Ubuntu 24.04 x86_64.
-Windows and WSL2 are unsupported.
+**Windows 11 x64** with Docker Desktop’s WSL 2 backend is a provisional target.
+Earlier candidates passed on one machine. See [Windows](#windows) for setup and
+the remaining checks. Run the launcher from Windows itself.
 [Hosted run](https://github.com/yairdocker/SafeBrowse/actions/runs/44850697203) ·
 [Stock arm64 gate](LINUX_SECURITY.md#stock-ubuntu-2404-arm64) ·
 [Stock x86_64 gate](LINUX_SECURITY.md#stock-ubuntu-2404-x86_64)
@@ -28,8 +30,9 @@ no longer needed to launch. Isolated bridge mode is required; do not
 silently fall back to a normal internal bridge on an older engine.
 
 Run it as your normal user. `./run.sh` and `./pin.sh` refuse to run as root or
-with `sudo`, and `./run.sh` refuses a rootless Docker daemon or one that
-reports no seccomp support. Those refusals happen before anything is created.
+with `sudo`. Windows `run` and `pin` also refuse an elevated shell.
+`./run.sh` refuses a rootless Docker daemon or one that reports no seccomp
+support. Those refusals happen before anything is created.
 
 ---
 
@@ -95,10 +98,10 @@ pool collision with another subnet, and stores its choice in the ignored
 stays on `127.0.0.1:3011`. Run `./run.sh` rather than `docker compose up` to get
 automatic subnet selection.
 
-The launcher waits for authenticated desktop readiness, opens a blank tab, and
-runs all automated verification checks. The requested URL is sent to Firefox
-only after they all pass. A failed check exits **1**; incomplete verification
-exits **2**. The containers remain available for diagnosis using `./verify.sh`
+The launcher waits for authenticated desktop readiness and Firefox’s profile
+lock, opens a blank tab, and runs all automated verification checks. It sends
+the requested URL to Firefox only after they all pass. A failed check exits
+**1**. Incomplete verification exits **2**. The containers remain available for diagnosis using `./verify.sh`
 and can be removed with `./stop.sh`. This gate does not prevent someone from
 manually using the running desktop before verification finishes.
 
@@ -117,6 +120,87 @@ certificate warning, log in with the generated credentials, and browse.
 
 Docker needs about 6 GB of memory allocated (Settings → Resources); the sandbox
 alone is capped at 4 GB. `run.sh` warns you if it's lower.
+
+---
+
+## Windows
+
+Run the shared launcher with native 64-bit CPython 3.12 or newer on Windows 11
+x64 (build 22000 or later). Use Docker Desktop in Linux-container mode with the
+WSL 2 backend and an ordinary, non-elevated PowerShell session. The optional
+`safebrowse.ps1` wrapper requires PowerShell 7.3 or newer. The
+[Windows evidence and verification guide](WINDOWS_WORK.md) records earlier
+candidate results and the checks needed for this revision.
+
+### Private checkout
+
+Use a plain directory on a fixed local NTFS drive, outside synced folders,
+network shares and WSL. Both the checkout and its ancestors must be protected
+from replacement by other accounts. The read-only checker reports permissions
+that violate this requirement. On a machine where the ProgramData directory
+passes its ancestor checks, you can create a private parent.
+
+```powershell
+$Python = 'C:\Path\To\python.exe'
+$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$dir = Join-Path $env:ProgramData "SafeBrowse-$([guid]::NewGuid())"
+New-Item -ItemType Directory -Path $dir -ErrorAction Stop
+icacls $dir /inheritance:r /grant:r "*$($sid):(OI)(CI)F" "*S-1-5-18:(OI)(CI)F"
+if ($LASTEXITCODE -ne 0) { throw "Could not protect the checkout directory." }
+```
+
+Use that directory for your checkout of the Windows candidate. Git’s
+`.gitattributes` keeps the Linux container inputs in LF format. From the
+checkout, select Docker Desktop’s local context for this PowerShell session and
+run the checker.
+
+```powershell
+$env:DOCKER_CONTEXT = 'desktop-linux'
+Remove-Item Env:DOCKER_HOST -ErrorAction SilentlyContinue
+& $Python scripts\windows_check.py
+```
+
+SafeBrowse pins the local Docker named pipe before making daemon requests.
+Resolve any checkout or Docker endpoint failure before starting a session.
+The checker includes PowerShell 7.3 in its full readiness report for the
+wrapper. You can use the direct Python commands without the wrapper.
+
+### Running it
+
+```powershell
+& $Python scripts\safebrowse.py run --url https://example.com/
+& $Python scripts\safebrowse.py run --resume --url https://example.com/
+& $Python scripts\safebrowse.py verify
+& $Python scripts\safebrowse.py logs 100
+& $Python scripts\safebrowse.py stop
+```
+
+The optional wrapper forwards the same arguments. Set `SAFEBROWSE_PYTHON`
+to the full path of the native Python interpreter to select it explicitly.
+
+```powershell
+$env:SAFEBROWSE_PYTHON = $Python
+.\safebrowse.ps1 run --url https://example.com/
+```
+
+Start a VPN session with `run --vpn mullvad --vpn-config PATH`. Add `--fresh`
+when you intend to replace an existing session and discard its profile.
+[VPN setup and status](VPN_SECURITY.md#setting-it-up-from-a-mullvad-export)
+describes the accepted export.
+
+Windows protects generated credentials and runtime state with access control
+lists for the current user and SYSTEM. The launcher refuses unsafe state.
+Docker Desktop can display different ownership and mode bits for a bind-mounted
+Windows file inside the container. The generated WireGuard configuration is
+mounted read-only into the VPN container.
+
+### Windows diagnostics
+
+Run `scripts\windows_check.py` with native Python to check the host,
+Docker endpoint and checkout. Run the launcher's `verify` subcommand to
+inspect a running session. See the
+[Windows verification guide](WINDOWS_WORK.md#verify-a-candidate) for the
+disposable Docker Desktop smoke test and the container suites.
 
 ---
 
@@ -424,27 +508,31 @@ that is another container, with keys generated for the run. It uses the
 production parser, generated configuration, pinned Gluetun image, Compose
 topology, firewall rules and verifier; only names, port, state directory and the
 permission to use a private endpoint are fixture settings, set in Python. It
-injects faults (route loss, interface removal, peer outage, container restart,
-stop/start and recreation) from a helper container and records every non-ARP
-packet on the VPN container's egress interface, in a separate capture for each
-scenario. The suite logs confirmed inbound IPv6 router solicitations separately.
-Only during peer recovery, it also logs inbound ICMP port-unreachable replies
-from the peer that quote UDP from the VPN container to the peer's WireGuard
-port. Every other non-ARP packet must be WireGuard traffic to or from the
-fixture peer. Each ordinary capture window requires tunnel traffic, except for the
-window after restart, which may be quiet. The positive control deliberately
-sends traffic outside the tunnel and checks that the capture rejects it.
-The suite can retain the raw captures and packet summaries. See
-[Capture diagnostics](VPN_SECURITY.md#capture-diagnostics).
+injects route loss, interface removal, loss of peer traffic, and VPN container
+restart, stop/start and recreation. The peer outage uses temporary firewall
+rules inside the fixture peer. The suite inspects captured packets on the VPN
+container’s egress interface, in a separate capture for each scenario.
 
-GitHub Actions runs the offline tests on `ubuntu-24.04` with Python 3.12 and
-3.14, and the three integration suites with Python 3.12. The integration job
-first prints the runner's host and daemon security settings
-(`tests/host_baseline.py`) and finally fails if they differ from the Linux
-baseline, because a hosted runner is not necessarily a stock Ubuntu
-installation. It then uploads the VPN suite's capture evidence as an artifact
-named `vpn-capture-diagnostics-<run>-<attempt>`, kept for seven days, whether
-the job passed or failed.
+The suite logs confirmed inbound IPv6 router solicitations separately. During
+peer recovery it also logs confirmed inbound ICMP port-unreachable replies
+from the peer that quote traffic to its WireGuard port. The remaining
+non-ARP packets in ordinary windows must be WireGuard traffic to or from the
+peer. The positive control deliberately sends traffic outside the tunnel and
+requires the capture to reject it. The suite checks saved-file integrity.
+Capture verdicts apply to the packets in the file, with traffic coverage
+unproven. [Capture diagnostics](VPN_SECURITY.md#capture-diagnostics)
+
+GitHub Actions runs the offline suite on Ubuntu 24.04 and Windows Server 2025
+with Python 3.12 and 3.14. The Windows job runs native Python without Docker
+Desktop. Docker Desktop verification requires the Windows smoke test and the
+three suites in a Windows 11 session.
+[Windows verification guide](WINDOWS_WORK.md#verify-a-candidate)
+
+The Ubuntu integration job runs all three suites with Python 3.12 and requires
+the documented Linux host baseline. It uploads the VPN capture diagnostics as
+`vpn-capture-diagnostics-<run>-<attempt>` for seven days, including failed
+runs. The host baseline describes the hosted runner.
+[Stock Ubuntu measurements](LINUX_SECURITY.md#release-gate-for-native-linux)
 
 On 21 November 2026, commit `77010d2` passed 392 offline tests on each Python
 version, 58 direct-mode checks, 34 launcher checks, 162 VPN checks and the
@@ -509,9 +597,9 @@ know you don't.
   Both stock Ubuntu configurations passed the gate with their default security settings.
   [Linux release evidence](LINUX_SECURITY.md#release-gate-for-native-linux)
 - **VPN tests use a controlled WireGuard peer.** They passed on macOS, hosted
-  Ubuntu x86_64 and stock Ubuntu arm64 and x86_64. Real Mullvad operation remains
-  unverified. Sites see the VPN server's address, and the provider sees the
-  gateway's destinations.
+  Ubuntu x86_64 and stock Ubuntu arm64 and x86_64. A prior Windows candidate
+  also passed on one Windows 11 x64 host. Live Mullvad testing is pending.
+  Sites see the VPN server’s address, and the provider sees the gateway’s destinations.
   [VPN evidence and limits](VPN_SECURITY.md#observed-results)
 - **The seccomp profile is wider than Docker's default.** It additionally lets
   processes in the browser container create user namespaces with their own
@@ -567,6 +655,12 @@ tests/cli_integration.py        real launcher against a disposable fixture sessi
 tests/integration_vpn.py        real launcher in VPN mode against a fixture WireGuard peer
 tests/vpn_capture.py            that suite's capture windows and failure diagnostics
 tests/host_baseline.py          read-only record of host and daemon security settings
+safebrowse.ps1                  optional Windows wrapper: finds a native Python, passes everything through
+scripts/windows_support.py      Windows DACL-based private files and handle-relative storage
+scripts/windows_check.py        read-only Windows readiness, Docker endpoint and checkout checks
+WINDOWS_WORK.md                 Windows test evidence and verification guide
+tests/windows_smoke.py          Docker Desktop transport checks from native Windows Python
+tests/fixture_paths.py          private fixture directories and link helpers for the tests
 .dockerignore                   allowlist of build inputs; excludes .env and .git
 ```
 
@@ -579,7 +673,10 @@ running as root or with `sudo` (rerun as your own user), a rootless Docker
 daemon or one without seccomp (outside what has been validated; see
 [LINUX_SECURITY.md](LINUX_SECURITY.md)), a Python older than 3.12, or carriage
 returns in `gateway/squid.conf` or `gateway/blocklist.txt`. `./stop.sh`,
-`./logs.sh` and `./verify.sh` still work in the first two cases.
+`./logs.sh` and `./verify.sh` still work in the first two cases. On Windows it
+also refuses an elevated token, a non-local Docker endpoint, or a checkout
+other accounts could change. Use the [Windows diagnostics](#windows-diagnostics)
+to find the refusal reason.
 
 **The launcher or `./stop.sh` says VPN storage is unsafe or was not removed
 completely.** Generated VPN secrets live in `.runtime/vpn/<session>/`. If

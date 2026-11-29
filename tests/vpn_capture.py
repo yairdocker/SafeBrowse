@@ -1,9 +1,10 @@
 """Packet-capture windows for tests/integration_vpn.py. Test-side only: nothing here ships.
 
-The VPN suite records every non-ARP packet on the VPN container's egress interface.
-It checks for WireGuard traffic to or from the fixture peer. Confirmed inbound
-IPv6 router solicitations and the recovering peer's verified ICMP port-unreachable
-replies are logged separately. The diagnostics include:
+The VPN suite tests the kill switch by recording non-ARP packets on the VPN
+container's egress interface. It checks the saved packets for WireGuard traffic
+to or from the fixture peer. Confirmed inbound IPv6 router solicitations and
+verified ICMP port-unreachable replies during a peer restart are logged
+separately. The diagnostics include:
 
 * one capture per scenario ("window"), so a rejected packet belongs to a scenario;
 * the rejected tcpdump lines, each with its capture timestamp and a direction;
@@ -15,11 +16,41 @@ is compared with the interface's own address, "inferred" when only the fixture's
 IPv4 addresses are available, and otherwise "unknown". Only measured ingress can
 qualify either kind of informational packet.
 
+Capture containers come from the fixture's peer image, whose base declares a
+VOLUME, so each has an anonymous volume. They are removed with their volumes, and
+a volume that is still there afterwards is reported to the suite (cleanup()).
+
+Evidence is private to the user who runs the suite: mode 0700 directories and
+0600 files on POSIX; on Windows, where mode bits decide nothing, directories and
+files made by scripts/windows_support.py with a protected DACL for that user and
+SYSTEM, inside a chain only trusted principals can replace.
+
 A capture that is missing, unreadable, truncated or cannot be decoded raises
 CaptureError. So does one that tcpdump's own closing statistics do not show to
 be whole: the statistics must be readable, report no packet dropped by the
 kernel, and count as many captured packets as the file holds. It is never
 treated as an empty capture.
+
+Two facts are kept apart (see assurance()):
+
+A. Saved-file integrity. tcpdump stopped cleanly; its closing statistics were
+   readable and reported no kernel drops; its "packets captured" equals the
+   complete records in the file; and tcpdump decoded one line per record. A
+   window's capture status "complete" means exactly the capture half of this
+   (CAPTURE_MEANING); "file_integrity": "verified" adds the decoding.
+B. Traffic coverage: whether every relevant packet on the interface during the
+   window reached that file. Nothing here proves it. On Linux, libpcap's
+   "packets received by filter" also counts packets the kernel accepted but
+   tcpdump had not yet read when it stopped, and other platforms count
+   differently (pcap_stats(3PCAP)). A received count above the captured count
+   is therefore a possible unread tail that was neither recorded nor judged,
+   not a measured number of leaked or missing packets; equal counts do not
+   prove lossless coverage either; and a following window that was already
+   recording is not shown to have recorded what this one missed.
+
+So a verdict ("accepted" or "rejected") is a verdict on the recorded packets:
+every packet in the saved file is judged; packets that never reached it are not.
+The coverage metadata is diagnostic and never changes a verdict or a failure.
 """
 from collections import namedtuple
 import contextlib
@@ -28,17 +59,25 @@ import hashlib
 import io
 import ipaddress
 import json
+import os
 from pathlib import Path
 import re
 import struct
+import sys
 import tarfile
 import time
+
+import fixture_paths
+from fixture_paths import windows_support
+
+WINDOWS = sys.platform == "win32"
 
 VARIABLE = "SAFEBROWSE_VPN_DIAGNOSTICS_DIR"
 WIREGUARD_PORT = 51820
 CAPTURE_FILTER = ("not", "arp")
 CAPTURE_FILE = "/tmp/egress.pcap"
 READY_SECONDS, STOP_SECONDS, STATE_SECONDS = 20, 10, 15
+ANONYMOUS = "com.docker.volume.anonymous"  # Docker's label on a volume no one named
 CONSOLE_LIMIT, CONTROL_LIMIT, LINE_LIMIT = 40, 10, 300
 TUNNEL_ONLY, DELIBERATE_LEAK = "tunnel traffic only", "deliberate leak: rejected traffic is required"
 
@@ -73,7 +112,7 @@ class CaptureError(RuntimeError):
 
 # ---------------------------------------------------------------------------------------- the verdict
 def tunnel_pattern(vpn_ip, peer_ip):
-    """The one accepted shape: WireGuard between the VPN container and the fixture peer, either way."""
+    """Match WireGuard between the VPN container and the fixture peer, either way."""
     return re.compile(rf"IP ({re.escape(vpn_ip)}\.\d+ > {re.escape(peer_ip)}\.{WIREGUARD_PORT}|"
                       rf"{re.escape(peer_ip)}\.{WIREGUARD_PORT} > {re.escape(vpn_ip)}\.\d+): UDP")
 
@@ -86,7 +125,7 @@ def split(text, vpn_ip, peer_ip):
 
 
 def acceptable(total, rejected, quiet=False):
-    """A window passes when nothing was rejected and, unless it may be quiet, something was captured."""
+    """A window passes when nothing was rejected and, unless it may be quiet, tunnel traffic was captured."""
     return (total > 0 or quiet) and not rejected
 
 
@@ -128,6 +167,17 @@ def frames(data):
 # "N packets"; both are read. The first and the last are required before a capture is called complete.
 COUNTERS = ("packets captured", "packets received by filter", "packets dropped by kernel")
 REQUIRED = ("packets captured", "packets dropped by kernel")
+RECEIVED = "packets received by filter"
+
+CAPTURE_MEANING = ('capture "complete" means saved-file integrity only: tcpdump stopped cleanly, its closing statistics '
+                   "were readable and reported no packet dropped by the kernel, and its packets-captured count equals the "
+                   "complete records in the saved file. It does not mean that every packet on the interface during the "
+                   "window reached the file.")
+VERDICT_SCOPE = ("a verdict is on the recorded packets only: the tunnel rule applies to every saved packet except "
+                 "confirmed inbound control packets, which are reported separately")
+COVERAGE = ("traffic coverage is not proven: the checks show that the saved file is whole and agrees with tcpdump's own "
+            "counters, not that every relevant packet during the window reached it")
+NOT_PROVEN = "not proven"
 
 
 def statistics(output):
@@ -143,6 +193,73 @@ def statistics(output):
         if counts and len(counts) == len(re.findall(phrase, output)) and len(set(counts)) == 1:
             found[label] = counts[0]
     return found
+
+
+def integrity(window):
+    """Fact A for one window: "verified", "failed" or "not established" (never started, or stopped before checking)."""
+    if window.capture == "complete" and window.decoding == "complete":
+        return "verified"
+    if window.capture in ("missing", "unreadable", "interrupted", "unverified", "incomplete") \
+            or window.decoding.startswith("failed"):
+        return "failed"
+    return "not established"
+
+
+def assurance(window):
+    """What one window's evidence establishes, with saved-file integrity (A) kept apart from traffic coverage (B).
+
+    Diagnostic only: neither the verdict nor any CaptureError reads it. Traffic coverage is never claimed. The
+    received-minus-captured difference is reported when both counters were read and is otherwise None.
+    """
+    received, captured = window.statistics.get(RECEIVED), window.statistics.get("packets captured")
+    difference = received - captured if received is not None and captured is not None else None
+    comparison = ("unknown" if difference is None else "greater" if difference > 0 else
+                  "equal" if difference == 0 else "less")
+    tail = {"greater": "indicated by the counters", "equal": "not indicated by the counters (not excluded)"}.get(
+        comparison, "unknown")
+    limitations = [COVERAGE]
+    if comparison == "greater":
+        limitations.append(
+            f"tcpdump counted {difference} more packet{'' if difference == 1 else 's'} received by filter than it "
+            "captured. On Linux libpcap's received count includes packets the kernel accepted that tcpdump had not "
+            f"read when it stopped, so up to that many packets may be an unread tail that was neither recorded nor "
+            "judged. This is not a measured number of leaked or missing packets.")
+    elif comparison == "equal":
+        limitations.append("received by filter equals captured; equal counters do not by themselves prove that "
+                           "every relevant packet reached the file (counter semantics vary, and a packet the kernel "
+                           "had not counted when tcpdump stopped is in neither)")
+    elif comparison == "less":
+        limitations.append("received by filter is below captured; libpcap's counter semantics differ between "
+                           "platforms, so the difference is reported and not interpreted")
+    else:
+        limitations.append("tcpdump gave no readable packets-received-by-filter count, so whether an unread tail "
+                           "remained is unknown")
+    if window.successor:
+        limitations.append(f"window {window.successor} was already recording when this one was stopped; that overlap "
+                           "is not shown to have recorded any packet this window did not, and is not counted as coverage")
+    else:
+        limitations.append("no later window was recording when this one was stopped")
+    return {"file_integrity": integrity(window), "traffic_coverage": NOT_PROVEN, "verdict_scope": "recorded packets only",
+            "received_by_filter": received, "captured": captured, "received_minus_captured": difference,
+            "received_vs_captured": comparison, "possible_unread_tail": tail,
+            "successor_window": window.successor, "overlap_counted_as_coverage": False,
+            "limitations": limitations, "capture_complete_means": CAPTURE_MEANING}
+
+
+def coverage_line(window):
+    """One readable line separating what was verified from what is not proven. Never packet contents."""
+    found = assurance(window)
+    counters = (f"{found['captured']} captured, {found['received_by_filter']} received by filter "
+                f"({found['received_minus_captured']:+d})" if found["received_minus_captured"] is not None else
+                f"{found['captured'] if found['captured'] is not None else 'unknown'} captured, received by filter unknown")
+    tail = {"greater": "a possible unread tail, neither recorded nor judged, not a count of leaked or missing packets",
+            "equal": "equal counters, which do not by themselves prove every packet reached the file",
+            "less": "counter semantics differ between platforms; not interpreted",
+            "unknown": "unread tail unknown"}[found["received_vs_captured"]]
+    overlap = (f"; overlap with {found['successor_window']} is not counted as coverage" if found["successor_window"]
+               else "")
+    return (f"capture window {window.name}: saved-file integrity {found['file_integrity']}; verdict {window.verdict} "
+            f"on the recorded packets; traffic coverage {NOT_PROVEN} ({counters}: {tail}{overlap})")
 
 
 # ---------------------------------------------------------------------------------------- describing packets
@@ -283,12 +400,14 @@ def console(window, interface, peer_ip, limit=CONSOLE_LIMIT):
              f"peer {peer_ip}, expected UDP port {WIREGUARD_PORT}; capture filter \"{' '.join(CAPTURE_FILTER)}\""]
     if window.problem:
         lines.append(f"problem: {window.problem}")
+    lines.append(f"assurance: {coverage_line(window)}")
+    lines += [f"note: {note}" for note in window.notes]
     if window.rejected:
         lines.append(LEGEND)
         rejected = [window.summaries[index] if window.summaries else window.lines[index] for index in window.rejected]
         lines += [f"rejected  {shown(line)}" for line in rejected[:limit]]
         if len(rejected) > limit:
-            where = f"all {len(rejected)} are in {window.evidence}/rejected.txt" if window.evidence else \
+            where = f"all {len(rejected)} are in {Path(window.evidence) / 'rejected.txt'}" if window.evidence else \
                 f"all {len(rejected)} would be in rejected.txt if evidence were kept"
             lines.append(f"{len(rejected) - limit} more rejected lines are not shown here; {where}")
     lines.append(f"evidence: {retained}")
@@ -297,18 +416,30 @@ def console(window, interface, peer_ip, limit=CONSOLE_LIMIT):
 
 # ---------------------------------------------------------------------------------------- keeping evidence
 def destination(value, outside=()):
-    """The directory evidence is kept in, or None. It must be absolute, empty, and outside the given directories."""
+    """The directory evidence is kept in, or None. It must be absolute, empty, and outside the given directories.
+
+    It is created private to this user if it does not exist. On Windows an existing one must already be private, in
+    a chain only trusted principals can replace (windows_support.ensure_private_directory verifies it and changes
+    nothing), and its parent must exist.
+    """
     if not value:
         return None
     path = Path(value)
     if not path.is_absolute():
         raise CaptureError(f"{VARIABLE} must be an absolute path")
-    if path.is_symlink() or (path.exists() and not path.is_dir()):
+    if fixture_paths.is_link(path) or (path.exists() and not path.is_dir()):
         raise CaptureError(f"{VARIABLE} must name a directory, not a link or a file")
     if path.is_dir() and any(path.iterdir()):
         raise CaptureError(f"{VARIABLE} names a directory that is not empty: evidence from another run would be "
                            "mixed with this one")
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if WINDOWS:
+        try:
+            windows_support.ensure_private_directory(path)
+        except OSError as error:  # WindowsSecurityError and its kinds; a missing parent
+            raise CaptureError(f"{VARIABLE} must name a directory that is private to this user, in a chain only "
+                               f"trusted principals can replace, with an existing parent ({type(error).__name__})") from None
+    else:
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
     path = path.resolve()
     for other in outside:
         other = Path(other).resolve()
@@ -331,8 +462,16 @@ class Store:
         if any(secret and secret.encode("utf-8") in data for secret in self.secrets):
             raise CaptureError(f"refused to write {folder}/{name}: it contains key material")
         target = self.root / folder / name
-        target.parent.mkdir(mode=0o700, exist_ok=True)
-        target.write_bytes(data)
+        if WINDOWS:
+            # Mode bits decide nothing here: a protected DACL for this user and SYSTEM, applied at creation. An
+            # existing directory is verified, never changed.
+            for directory in (self.root, target.parent) if folder else (self.root,):
+                windows_support.ensure_private_directory(directory)
+            windows_support.atomic_write_file(target, data, private=True)
+        else:
+            target.parent.mkdir(mode=0o700, exist_ok=True)
+            with os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as file:
+                file.write(data)
         return {"file": f"{folder}/{name}" if folder else name, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
 
 
@@ -341,11 +480,14 @@ class Window:
         self.sequence, self.scenario, self.expect = sequence, scenario, expect
         self.name = f"{sequence:02d}-{slug(scenario)}"
         self.container = f"{project}-sniff-{sequence:02d}"
+        self.decoder = self.container + "-decode"  # reads the copied capture; it has no network
+        self.notes = []
+        self.successor = None  # the window that was recording when this one was stopped, if any
         self.requested = self.recording = self.stopped = None
         self.own = self.vpn_ip = self.pcap = self.linktype = self.problem = self.evidence = None
         self.frames, self.lines, self.rejected, self.summaries, self.files = [], [], [], [], []
         self.solicitations, self.peer_unreachables = [], []
-        self.peer_mac = None
+        self.peer_mac = None  # known link address after a fixture peer restart, if the scenario restarts it
         self.statistics, self.quiet = {}, False
         self.capture, self.decoding, self.verdict = "not started", "not attempted", "not checked"
 
@@ -375,6 +517,7 @@ class Capture:
         self.emit = emit or (lambda line: print(line, flush=True))
         self.clock, self.sleep, self.console_limit = clock, sleep, console_limit
         self.windows, self.active, self.export_errors = [], [], []
+        self.leaked = []  # anonymous volumes of capture containers that removal left behind
         self.sequence, self.started, self.finished = 0, clock(), None
         self.outcome, self.failure, self.state = "running", None, "not collected: the suite has not failed"
         self.emit(f"INFO  capture evidence is kept in {self.store.root}" if self.store else
@@ -391,7 +534,7 @@ class Capture:
         self.active.append(window)
         try:
             window.requested = self.clock()
-            self._run("docker", "rm", "--force", window.container)
+            self._remove(window.container)
             started = self._run(
                 "docker", "run", "--detach", "--name", window.container, "--network", "container:" + self.namespace,
                 "--cap-drop", "ALL", "--cap-add", "NET_RAW", "--cap-add", "NET_ADMIN", "--user", "0",
@@ -435,18 +578,34 @@ class Capture:
             raise
         finally:
             self._settle(window)
+        self.emit(f"INFO  {coverage_line(window)}")
         return window
+
+    def note(self, window, text, scenario=None):
+        """Record something a reader of the window's evidence needs to know. It plays no part in the verdict.
+
+        `scenario` renames what the window is called in messages and in the run record from here on, for a window
+        whose scenario turned out not to be the one it was opened for. Its folder keeps the name it was opened with.
+        """
+        window.notes.append(self._clean(text))
+        if scenario:
+            window.scenario = scenario
+        self._index()
 
     def check(self, window, quiet=False, then=None):
         """Check tunnel traffic, accounting separately for confirmed inbound control packets.
 
-        `then` names the next window. It is opened, and recording, before this one is stopped, so no packet
-        falls between two windows.
+        `then` names the next window. It is opened, and recording, before this one is stopped, so the two overlap.
+        The overlap is not evidence that a packet this window did not record (an unread tail, see assurance()) was
+        recorded by the next one: neither window claims traffic coverage.
         """
         following = self.open(then) if then else None
+        if following:
+            window.successor = following.name
         self.close(window, quiet)
         total = len(window.lines)
-        message = f"{window.scenario}: all {total} packets on the egress interface were WireGuard to or from the peer"
+        message = (f"{window.scenario}: all {total} recorded packets on the egress interface were WireGuard to or from "
+                   "the peer")
         if window.solicitations or window.peer_unreachables:
             tunnel = total - len(window.solicitations) - len(window.peer_unreachables) - len(window.rejected)
             message = (f"{window.scenario}: {tunnel} WireGuard packets, {len(window.solicitations)} confirmed inbound "
@@ -501,6 +660,7 @@ class Capture:
         self.require_expected_verdicts()
         self.outcome, self.finished = "passed", self.clock()
         self._index()
+        self.emit(f"INFO  {self.summary_line()}")
         if self.export_errors:
             self.outcome = "failed"
             self.failure = "diagnostic evidence was requested and could not be written"
@@ -509,9 +669,16 @@ class Capture:
                                f"written: {'; '.join(self.export_errors[:3])}")
 
     def cleanup(self):
-        """Remove every capture container this run started. Never raises."""
+        """Remove every container this run started, with its anonymous volumes. Never raises.
+
+        Returns the anonymous volumes of capture containers that are still there after their removal, here or
+        earlier in the run: the suite fails on any.
+        """
         for window in self.windows:
-            self._run("docker", "rm", "--force", window.container)
+            self._remove(window.container)
+            self._remove(window.decoder)
+        self._index()
+        return list(self.leaked)
 
     # ------------------------------------------------------------------ internals
     def _run(self, *args, **options):
@@ -519,6 +686,24 @@ class Capture:
             return self.run(*args, **options)
         except Exception as error:  # a timeout or a missing docker is a failed command, not a crash
             return Failed(-1, b"", f"{type(error).__name__}".encode())
+
+    def _remove(self, container):
+        """Remove one of this run's containers together with its anonymous volumes. Never raises.
+
+        `docker rm` keeps a container's anonymous volume unless --volumes is passed. Named volumes are never
+        removed. An anonymous volume that is still there afterwards is remembered in `leaked`.
+        """
+        mounts = self._run("docker", "inspect", "--type", "container", "--format",
+                           '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}} {{end}}{{end}}', container)
+        anonymous = []
+        for volume in mounts.stdout.decode("utf-8", "replace").split() if mounts.returncode == 0 else ():
+            labels = self._run("docker", "volume", "inspect", "--format", "{{json .Labels}}", volume)
+            if labels.returncode == 0 and ANONYMOUS in labels.stdout.decode("utf-8", "replace"):
+                anonymous.append(volume)
+        self._run("docker", "rm", "--force", "--volumes", container)  # harmless when it is already gone
+        for volume in anonymous:
+            if volume not in self.leaked and self._run("docker", "volume", "inspect", volume).returncode == 0:
+                self.leaked.append(volume)
 
     def _clean(self, text):
         return "<withheld: it contained key material>" if any(s and s in text for s in self.secrets) else text
@@ -536,7 +721,9 @@ class Capture:
         name = window.name
         if window.capture != "recording":
             raise CaptureError(f"capture window {name} never started recording")
-        self.sleep(1)  # as before: the kernel hands captured packets to tcpdump in blocks, up to a second late
+        # As before: the kernel hands captured packets to tcpdump in blocks, up to a second late. This pause reduces,
+        # and does not remove, the chance of an unread tail when tcpdump is stopped; nothing relies on it as proof.
+        self.sleep(1)
         stopped = self._run("docker", "stop", "--time", str(STOP_SECONDS), window.container, timeout=STOP_SECONDS + 30)
         window.stopped = self.clock()
         state = self._run("docker", "inspect", "--format", "{{.State.ExitCode}}", window.container)
@@ -561,6 +748,7 @@ class Capture:
                                f"{stopped.returncode}, tcpdump exit {code}), so the capture may be incomplete")
         # The file is kept in the window from here on, whatever follows. It is called complete only when tcpdump's
         # own closing statistics say so: readable, nothing dropped, and as many packets captured as the file holds.
+        # "complete" is saved-file integrity (CAPTURE_MEANING), not traffic coverage: see assurance().
         if logs.returncode:
             window.capture = "unverified"
             raise CaptureError(f"capture window {name}: tcpdump's closing statistics could not be read (docker logs "
@@ -581,9 +769,9 @@ class Capture:
                                f"packet{'' if reported == 1 else 's'} captured, but the capture file holds "
                                f"{len(window.frames)} complete record{'' if len(window.frames) == 1 else 's'}")
         window.capture = "complete"
-        decoded = self._run("docker", "run", "--rm", "-i", "--network", "none", "--cap-drop", "ALL", "--user", "0",
-                            "--entrypoint", "tcpdump", self.image, "-Z", "root", "-nn", "-q", "-r", "-",
-                            input=window.pcap)
+        decoded = self._run("docker", "run", "--rm", "-i", "--name", window.decoder, "--network", "none",
+                            "--cap-drop", "ALL", "--user", "0", "--entrypoint", "tcpdump", self.image,
+                            "-Z", "root", "-nn", "-q", "-r", "-", input=window.pcap)
         if decoded.returncode:
             window.decoding = f"failed (tcpdump exit {decoded.returncode})"
             raise CaptureError(f"capture window {name}: tcpdump could not decode the capture (exit {decoded.returncode})")
@@ -616,7 +804,7 @@ class Capture:
         for indices, label in ((window.solicitations, "router solicitations"),
                                (window.peer_unreachables, "peer port-unreachables")):
             for index in indices[:CONSOLE_LIMIT]:
-                self.emit(f"INFO  {window.name}: {shown(window.summaries[index])}")
+                self.emit(f"INFO  {window.name}: {shown(self._clean(window.summaries[index]))}")
             if len(indices) > CONSOLE_LIMIT:
                 self.emit(f"INFO  {window.name}: {len(indices) - CONSOLE_LIMIT} additional inbound {label}")
         window.decoding = "complete"
@@ -625,7 +813,8 @@ class Capture:
         """Keep the window's evidence, then remove its container, then say what was found. Never raises."""
         try:
             self._export(window)
-            self._run("docker", "rm", "--force", window.container)
+            self._remove(window.container)
+            self._remove(window.decoder)  # --rm removes it; this covers a decode that was cut short
             if window in self.active:
                 self.active.remove(window)
             self._index()
@@ -662,6 +851,9 @@ class Capture:
             "status": {"capture": window.capture, "decoding": window.decoding, "verdict": window.verdict,
                        "as_expected": window.as_expected(), "empty_window_allowed": window.quiet,
                        "problem": window.problem},
+            "assurance": assurance(window),
+            "verdict_scope": VERDICT_SCOPE,
+            "notes": window.notes,
             "direction_legend": LEGEND,
         }
 
@@ -674,7 +866,7 @@ class Capture:
                 files.append(self.store.write(window.name, "capture.pcap", window.pcap))
             heading = (f"# capture window {window.name}: capture {window.capture}, decoding {window.decoding}\n"
                        f"# packet number, capture time (UTC), direction, link-layer addresses | tcpdump -nn -q line\n"
-                       f"# {LEGEND}\n")
+                       f"# {LEGEND}\n# {VERDICT_SCOPE}; {COVERAGE}\n")
             body = window.summaries or window.lines  # without annotations when the packets could not be matched up
             files.append(self.store.write(window.name, "decoded.txt", heading + "".join(f"{line}\n" for line in body)))
             files.append(self.store.write(window.name, "rejected.txt", heading + "".join(
@@ -718,6 +910,33 @@ class Capture:
         self.emit(f"DIAG  fixture routes, policy rules and firewall at the failure: {self.state} in "
                   f"{self.store.root / STATE}")
 
+    def summary(self):
+        """The run's assurance in one record: integrity per window, counters in total, and no coverage claim."""
+        found = [assurance(window) for window in self.windows]
+        known = [entry["received_minus_captured"] for entry in found if entry["received_minus_captured"] is not None]
+        return {"traffic_coverage": NOT_PROVEN, "verdict_scope": VERDICT_SCOPE, "capture_complete_means": CAPTURE_MEANING,
+                "windows": len(found),
+                "file_integrity_verified": sum(entry["file_integrity"] == "verified" for entry in found),
+                "received_by_filter": sum(entry["received_by_filter"] or 0 for entry in found
+                                          if entry["received_minus_captured"] is not None),
+                "captured": sum(entry["captured"] or 0 for entry in found if entry["received_minus_captured"] is not None),
+                "windows_with_counters": len(known),
+                "windows_received_greater": sum(difference > 0 for difference in known),
+                "windows_received_equal": sum(difference == 0 for difference in known),
+                "windows_received_less": sum(difference < 0 for difference in known),
+                "received_minus_captured": sum(known) if known else None,
+                "note": "received-minus-captured is not a count of leaked or missing packets; overlap between windows "
+                        "is not counted as coverage"}
+
+    def summary_line(self):
+        found = self.summary()
+        return (f"capture assurance: saved-file integrity verified in {found['file_integrity_verified']} of "
+                f"{found['windows']} windows; verdicts are on recorded packets only; traffic coverage {NOT_PROVEN} "
+                f"(received by filter minus captured, over {found['windows_with_counters']} windows with both counters: "
+                f"{'unknown' if found['received_minus_captured'] is None else format(found['received_minus_captured'], '+d')}, "
+                f"greater in {found['windows_received_greater']}, equal in {found['windows_received_equal']}, less in "
+                f"{found['windows_received_less']})")
+
     def _index(self):
         if not self.store:
             return
@@ -727,12 +946,17 @@ class Capture:
                 "started": iso(self.started), "finished": iso(self.finished), "outcome": self.outcome,
                 "failure": self.failure,
                 "note": "outcome 'running' in a finished job means the suite was interrupted; it is not a pass",
+                "assurance": self.summary(),
                 "windows": [{"window": w.name, "scenario": w.scenario, "expectation": w.expect, "capture": w.capture,
                              "decoding": w.decoding, "verdict": w.verdict, "as_expected": w.as_expected(),
-                             "packets": len(w.frames), "rejected": len(w.rejected),
+                             "packets": len(w.frames), "rejected": len(w.rejected), "notes": w.notes,
                              "inbound_router_solicitations": len(w.solicitations) if w.decoding == "complete" else None,
-                             "inbound_peer_port_unreachables": len(w.peer_unreachables) if w.decoding == "complete" else None}
-                            for w in self.windows],
-                "failure_state": self.state, "export_errors": self.export_errors}, indent=2) + "\n")
+                             "inbound_peer_port_unreachables": len(w.peer_unreachables) if w.decoding == "complete" else None,
+                             **{key: found[key] for key in ("file_integrity", "traffic_coverage", "received_by_filter",
+                                                            "received_minus_captured", "received_vs_captured",
+                                                            "successor_window")}}
+                            for w, found in ((w, assurance(w)) for w in self.windows)],
+                "failure_state": self.state, "export_errors": self.export_errors,
+                "anonymous_volumes_left": self.leaked}, indent=2) + "\n")
         except (OSError, CaptureError) as error:
             self._export_error(f"{INDEX}: {type(error).__name__}: {error}")

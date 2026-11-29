@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""Run the real stack against local fixtures. No production containers are touched."""
+"""Run the real stack against local fixtures. No production containers are touched.
+
+Host-side steps use only Python and the docker CLI, on every platform: the desktop
+probe is the launcher's own, the fixture certificate is made inside the fixture image,
+and every file a container reads is written with exact LF bytes. On Windows the
+fixture directory is private (tests/fixture_paths.py) and Docker is reached only
+through Docker Desktop's local named pipe, established with the launcher's rules.
+"""
 import contextlib
 import io
 import ipaddress
@@ -12,22 +19,17 @@ import signal
 import socket
 import subprocess
 import sys
-import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "scripts"))
+sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "tests")]
+import fixture_paths
 import open_url
 import safebrowse
 import verify
 
-
-def command(*args, env=None, input=None, timeout=60, check=True):
-    result = subprocess.run(args, env=env, input=input, capture_output=True, text=True, timeout=timeout)
-    if check and result.returncode:
-        # Commands/config output can contain credentials; never print them.
-        raise RuntimeError(f"{args[0]} operation failed (exit {result.returncode})")
-    return result
+# Bytes in, UTF-8 out; commands and their output can contain credentials and are never printed.
+command, write = fixture_paths.command, fixture_paths.write
 
 
 def wait_for(description, check, seconds=180):
@@ -137,12 +139,196 @@ while True:
                               'target': socket.inet_ntoa(data[16:20]), 'dport': target}) + '\n')
 '''
 
+def production_lock_reader():
+    """The production opener's own lines that read the profile locks (in open_url.OPEN_PROBE), verbatim: which lock
+    files count and how a lock's target names its PID. The fixture runs them; it never restates them."""
+    source, first, last = open_url.OPEN_PROBE, 'holders = set()\n', 'starting = False\n'
+    if source.count(first) != 1 or source.count(last) != 1 or source.index(first) > source.index(last):
+        raise RuntimeError('fixture no longer matches the production opener: its profile-lock reader was not found')
+    return source[source.index(first):source.index(last)]
+
+
+# Fixture fault injection, run in the browser container as its desktop user (`freeze`): end the desktop's Firefox,
+# start it again with exactly its own command line and environment (kept in memory, never output), and stop the new
+# process at once. It then exists, as the desktop's Firefox does in its first moments, without its profile. A start
+# can win the race and take its profile lock before the stop lands, so the setup succeeds only once it has seen,
+# with the process stopped: the started process itself, a Firefox browser process of UID 1000, holding no lock
+# the production opener recognises, and the only Firefox browser process. Otherwise that attempt is ended with
+# everything it started, confirmed gone, and the setup tries again: at most ATTEMPTS starts, none after
+# SETUP_SECONDS. No lock file is ever touched. Prints {"pid": ..., "attempts": [...]} ("pid" null when the
+# setup failed); `kill -CONT` lets the process continue. `check PID` prints that process's state now.
+FROZEN_FIREFOX = r'''
+import glob, json, os, signal, subprocess, sys, time
+ATTEMPTS, SETUP_SECONDS, STOP_SECONDS, END_SECONDS, DESKTOP_UID = 3, 60, 5, 20, 1000
+LOCK_READER = %(reader)r
+
+
+def lock_holders():
+    """The PIDs (text) the profile locks name, read by the production opener's own lines."""
+    scope = {'glob': glob, 'os': os}
+    exec(LOCK_READER, scope)
+    return scope['holders']
+
+
+def processes():
+    """{pid: (argv, real UID, state, parent PID, process group)} for every process visible here."""
+    table = {}
+    for path in glob.glob('/proc/[0-9]*/stat'):
+        pid = int(path.split('/')[2])
+        try:
+            with open(path, 'rb') as f:
+                stat = f.read()
+            with open('/proc/%%d/cmdline' %% pid, 'rb') as f:
+                args = [a for a in f.read().split(b'\0') if a]
+            with open('/proc/%%d/status' %% pid, 'rb') as f:
+                uid = next(int(line.split()[1]) for line in f if line.startswith(b'Uid:'))
+        except (OSError, StopIteration, ValueError, IndexError):
+            continue
+        fields = stat[stat.rindex(b')') + 2:].split()
+        table[pid] = (args, uid, fields[0].decode(), int(fields[1]), int(fields[2]))
+    return table
+
+
+def browsers(table):
+    """Firefox browser processes: every Firefox that is not a content process (a tab request counts)."""
+    return sorted(pid for pid, entry in table.items()
+                  if entry[0] and b'firefox' in os.path.basename(entry[0][0]) and b'-contentproc' not in entry[0])
+
+
+def precondition(pid, table, holders):
+    """None when `pid` is a stopped Firefox browser process of the desktop user that holds no profile lock and is the
+    only Firefox browser process; otherwise what is not so."""
+    if pid not in table:
+        return 'the started Firefox no longer exists'
+    if pid not in browsers(table):
+        return 'the started process is not a Firefox browser process'
+    if table[pid][1] != DESKTOP_UID:
+        return 'the started Firefox does not run as UID %%d' %% DESKTOP_UID
+    if table[pid][2] != 'T':
+        return 'the started Firefox is not stopped (state %%s)' %% table[pid][2]
+    if str(pid) in holders:
+        return 'lost the race: the started Firefox took its profile lock before it was stopped'
+    if browsers(table) != [pid]:
+        return 'another Firefox browser process exists'
+    return None
+
+
+def observe(pid, clock=time.monotonic, sleep=time.sleep):
+    """Wait (at most STOP_SECONDS) until `pid` is stopped, then report the precondition: None when it holds. The lock
+    is read after the process is seen stopped, so it cannot change afterwards."""
+    until = clock() + STOP_SECONDS
+    while True:
+        table = processes()
+        if pid not in table or table[pid][2] == 'T' or clock() >= until:
+            return precondition(pid, table, lock_holders())
+        sleep(0.05)
+
+
+def end(child, clock=time.monotonic, sleep=time.sleep, kill=os.kill):
+    """End one setup attempt: the started Firefox and every process it started (its descendants and its process
+    group), first with SIGTERM (and SIGCONT, as a stopped process acts on it only when it continues), then SIGKILL.
+    True once every one of them has exited."""
+    tracked = set()
+
+    def alive():
+        table = processes()
+        tracked.add(child.pid)
+        grown = True
+        while grown:
+            found = {pid for pid, entry in table.items() if entry[3] in tracked or entry[4] == child.pid}
+            grown = not found <= tracked
+            tracked.update(found)
+        child.poll()  # reaps the started process once it has exited
+        table = processes()
+        return {pid for pid in tracked if pid in table and table[pid][2] != 'Z'}
+    for signals, seconds in (((signal.SIGTERM, signal.SIGCONT), END_SECONDS / 2), ((signal.SIGKILL,), END_SECONDS / 2)):
+        for pid in alive():
+            for number in signals:
+                try:
+                    kill(pid, number)
+                except OSError:
+                    pass
+        until = clock() + seconds
+        while clock() < until:
+            if not alive():
+                return True
+            sleep(0.1)
+    return not alive()
+
+
+def establish(start, observe, end, clock=time.monotonic, attempts=ATTEMPTS, seconds=SETUP_SECONDS):
+    """Start a stopped Firefox until the precondition holds: at most `attempts` starts, none begun after `seconds`.
+    Each lost attempt is ended, and confirmed gone, before the next. Returns (child or None, every attempt's record)."""
+    deadline, record = clock() + seconds, []
+    while len(record) < attempts and clock() < deadline:
+        child = start()
+        try:
+            reason = observe(child.pid)
+        except BaseException:
+            end(child)
+            raise
+        if reason is None:
+            record.append({'attempt': len(record) + 1, 'result': 'established'})
+            return child, record
+        ended = end(child)
+        record.append({'attempt': len(record) + 1, 'result': reason, 'ended': ended})
+        if not ended:
+            break
+    return None, record
+
+
+def stop_desktop(deadline):
+    """End the desktop's Firefox; return its command line and environment (or None and the reason it could not)."""
+    table = processes()
+    desktop = [pid for pid in browsers(table) if b'--new-tab' not in table[pid][0]]
+    if len(desktop) != 1:
+        return None, 'expected exactly one desktop Firefox, found %%d' %% len(desktop)
+    with open('/proc/%%d/environ' %% desktop[0], 'rb') as f:
+        env = dict(e.split(b'=', 1) for e in f.read().split(b'\0') if b'=' in e)
+    saved = table[desktop[0]][0], env
+
+    def firefox():
+        return [pid for pid, entry in processes().items() if entry[0] and b'firefox' in os.path.basename(entry[0][0])]
+    for pid in firefox():
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    while firefox() and time.monotonic() < deadline:
+        time.sleep(0.2)
+    return (None, 'the desktop Firefox did not stop') if firefox() else (saved, None)
+
+
+if __name__ == '__main__':
+    if sys.argv[1:2] == ['check']:
+        pid, table, holders = int(sys.argv[2]), processes(), lock_holders()
+        print(json.dumps({'precondition': precondition(pid, table, holders), 'holds_profile': str(pid) in holders,
+                          'state': table[pid][2] if pid in table else None, 'browsers': browsers(table)}))
+        sys.exit(0)
+    begun = time.monotonic()
+    saved, problem = stop_desktop(begun + 30)
+    if problem:
+        print(json.dumps({'pid': None, 'attempts': [], 'problem': problem}), flush=True)
+        os._exit(0)
+    argv, env = saved
+
+    def start():
+        child = subprocess.Popen(argv, env=env, cwd='/config', stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, start_new_session=True)
+        os.kill(child.pid, signal.SIGSTOP)
+        return child
+    child, record = establish(start, observe, end, seconds=max(0.0, SETUP_SECONDS - (time.monotonic() - begun)))
+    print(json.dumps({'pid': child and child.pid, 'attempts': record}), flush=True)
+    os._exit(0)
+''' % {'reader': production_lock_reader()}
+
 
 def main():
     # Keep the test independent of the caller's Compose overrides and credentials.
     env = {k: v for k, v in os.environ.items() if not k.startswith('COMPOSE_')
            and k not in ('SANDBOX_USER', 'SANDBOX_PASSWORD', 'SANDBOX_SUBNET', 'SQUID_CONFIG_PATH')}
     env.update(SANDBOX_USER='integration', SANDBOX_PASSWORD=secrets.token_hex(24))
+    print(f"INFO  Docker endpoint: {fixture_paths.pin_docker_endpoint(env)}", flush=True)
     major = int(command('docker', 'version', '--format', '{{.Server.Version}}', env=env).stdout.split('.')[0])
     require(major >= 28, 'Docker Engine supports isolated bridge mode (28+)')
     daemon = verify.daemon_security()
@@ -180,21 +366,22 @@ def main():
         listener.bind(('127.0.0.1', 0))
         port = str(listener.getsockname()[1])
     image = project + ':test'
-    with tempfile.TemporaryDirectory(prefix=project + '-') as directory:
+    with fixture_paths.TemporaryDirectory(prefix=project + '-') as directory:
         fixture = Path(directory)
-        os.chmod(fixture, 0o755)  # bind-mounted fixture files must be readable by Squid's UID
+        if os.name == 'posix':
+            os.chmod(fixture, 0o755)  # bind-mounted fixture files must be readable by Squid's UID
         (fixture / 'policies').mkdir()
         (fixture / 'gateway').mkdir()
         for name in ('Dockerfile', '.dockerignore'):
             shutil.copyfile(ROOT / name, fixture / name)
-        policy = json.loads((ROOT / 'policies/firefox-policies.json').read_text())
+        policy = json.loads((ROOT / 'policies/firefox-policies.json').read_text(encoding='utf-8'))
         for key in ('HTTPProxy', 'SSLProxy'):
             require(policy['policies']['Proxy'][key] == 'gateway:3128', f'fixture recognizes {key}')
         policy_path = fixture / 'policies/firefox-policies.json'
-        policy_path.write_text(json.dumps(policy))
-        squid = replace_once((ROOT / 'gateway/squid.conf').read_text(), 'acl sandbox src 172.28.0.0/24',
+        write(policy_path, json.dumps(policy))
+        squid = replace_once((ROOT / 'gateway/squid.conf').read_bytes().decode('utf-8'), 'acl sandbox src 172.28.0.0/24',
                              'acl sandbox src ' + sandbox_subnet)
-        (fixture / 'gateway/squid.conf').write_text(squid + '\nhosts_file /etc/squid/fixture-hosts\n')
+        write(fixture / 'gateway/squid.conf', squid + '\nhosts_file /etc/squid/fixture-hosts\n')
         shutil.copyfile(ROOT / 'gateway/blocklist.txt', fixture / 'gateway/blocklist.txt')
         # The same line-ending check the launcher applies before it starts anything.
         safebrowse.check_security_inputs(safebrowse.Host(session=safebrowse.Session(root=fixture), environ={}))
@@ -202,16 +389,14 @@ def main():
                 and b'\n.doubleclick.net\n' in (ROOT / 'gateway/blocklist.txt').read_bytes(),
                 'fixture gateway uses the repository blocklist unchanged, with LF line endings')
         # Two names for the same live local server: one on the blocklist, one not.
-        (fixture / 'hosts').write_text(f'{private_ip} private.safebrowse.test\n127.0.0.1 localtest.me\n'
-                                       f'{named_ip} ads.doubleclick.net\n{named_ip} allowed.safebrowse.test\n')
-        (fixture / 'server.py').write_text(SERVER)
-        (fixture / 'dns_observer.py').write_text(DNS_OBSERVER)
-        (fixture / 'dns_sniff.py').write_text(DNS_SNIFFER)
-        command('openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
-                '-subj', '/CN=SafeBrowse integration', '-addext', 'subjectAltName=IP:' + public_ip,
-                '-keyout', str(fixture / 'key.pem'), '-out', str(fixture / 'cert.pem'))
-        # The fixture private key is ephemeral and is never used outside this test.
-        (fixture / 'key.pem').chmod(0o644)
+        write(fixture / 'hosts', f'{private_ip} private.safebrowse.test\n127.0.0.1 localtest.me\n'
+                                 f'{named_ip} ads.doubleclick.net\n{named_ip} allowed.safebrowse.test\n')
+        write(fixture / 'server.py', SERVER)
+        write(fixture / 'dns_observer.py', DNS_OBSERVER)
+        write(fixture / 'dns_sniff.py', DNS_SNIFFER)
+        require(all(b'\r' not in (fixture / name).read_bytes() for name in
+                    ('hosts', 'server.py', 'dns_observer.py', 'dns_sniff.py', 'gateway/squid.conf', 'policies/firefox-policies.json')),
+                'every fixture file a container reads was written with LF line endings')
         model = json.loads(command('docker', 'compose', '--env-file', os.devnull, '-f', str(ROOT / 'docker-compose.yml'),
                                    '-p', project, 'config', '--format', 'json', env=env).stdout)
         model['name'] = project
@@ -260,8 +445,9 @@ def main():
                                        networks={'sandbox_net': {'ipv4_address': observer_sandbox_ip},
                                                  'egress_net': {'ipv4_address': observer_public_ip}})
         config_path = fixture / 'compose.json'
-        config_path.write_text(json.dumps(model))
-        config_path.chmod(0o600)
+        write(config_path, json.dumps(model))  # holds the fixture password: in a private directory on Windows
+        if os.name == 'posix':
+            config_path.chmod(0o600)
         compose = ['docker', 'compose', '-f', str(config_path), '-p', project]
         require(set(services) == {'gateway', 'uiproxy', 'safebrowse', 'fixture', 'named', 'dnsobserver'} and not gw.get('network_mode')
                 and all(services[name]['labels'] == {'safebrowse.schema': '1', 'safebrowse.session': 'manual',
@@ -278,13 +464,8 @@ def main():
                                 (f'http://{private_ip}/denied-private', 'http://private.safebrowse.test/denied-hostname',
                                  f'http://{public_ip}:8080/denied-port', 'http://ads.doubleclick.net/denied-blocklist'))
         def desktop_ready():
-            url = f'https://127.0.0.1:{port}/'
-            anon = command('curl', '--disable', '-ks', '--noproxy', '*', '--max-time', '3', '-o', '/dev/null',
-                           '-w', '%{http_code}', url, check=False)
-            auth = command('curl', '--disable', '--config', '-', '-ks', '--noproxy', '*', '--max-time', '3',
-                           '-o', '/dev/null', '-w', '%{http_code}', url,
-                           input=f'user = "{env["SANDBOX_USER"]}:{env["SANDBOX_PASSWORD"]}"\n', check=False)
-            return anon.returncode == auth.returncode == 0 and anon.stdout == '401' and auth.stdout == '200'
+            # The launcher's own probe: 401 without credentials, then 200 with them, on 127.0.0.1 only.
+            return safebrowse.desktop_ready(safebrowse.desktop_status, int(port), env['SANDBOX_USER'], env['SANDBOX_PASSWORD'])
         def requests(server='fixture'):
             result = command('docker', 'exec', f'{project}-{server}', 'cat', '/tmp/requests.jsonl', check=False)
             return [json.loads(line) for line in result.stdout.splitlines()]
@@ -339,9 +520,12 @@ def main():
             return probe, [line.split()[0] for line in output.getvalue().splitlines()]
         def observed_queries(name):
             return [query for query in lines(project + '-dnsobserver', '/tmp/queries.jsonl') if query['name'] == name]
+        volumes_before = fixture_paths.anonymous_volumes(env)
         try:
             print('Building the pinned image and starting the isolated integration stack...', flush=True)
             command(*compose, 'build', env=env, timeout=900)
+            # The fixture server's certificate, made with the image's own openssl: no host OpenSSL is needed.
+            fixture_paths.make_certificate(fixture, image, 'SafeBrowse integration', public_ip, env)
             command(*compose, 'up', '-d', env=env, timeout=180)
             wait_for('desktop requires authentication and accepts fixture credentials', desktop_ready)
             wait_for('Firefox accepts a blank initialization tab', lambda: open_url.open_url('about:blank', config.browser) == 0, 60)
@@ -362,9 +546,22 @@ def main():
             else:
                 print('INFO  this daemon reports no AppArmor; AppArmor confinement was not exercised', flush=True)
             # The verifier must tell the approved configuration from weaker or merely different ones.
-            counts, output = confinement(unapproved('unconfined', 'seccomp=unconfined'))
-            require(counts['FAIL'] >= 5 and "seccomp=unconfined: Docker's outer syscall filter is disabled" in output
-                    and 'FAIL  a UID 1000 process outside Firefox' in output and 'FAIL  outer filter refuses' in output,
+            unconfined = unapproved('unconfined', 'seccomp=unconfined')
+            counts, output = confinement(unconfined)
+            # Some backends (Docker Desktop's WSL 2 VM) give every process a seccomp filter of their own, outside
+            # Docker. Measured here, in this very container: with one, "has a filter" cannot fail, and only the
+            # functional checks (calls the kernel always permits are refused, namespace calls) show Docker's is off.
+            status = command('docker', 'exec', '--user', '1000:1000', unconfined, 'grep', '-E', '^Seccomp_filters:',
+                             '/proc/self/status', env=env, check=False).stdout.split()
+            inherited = int(status[1]) if len(status) == 2 and status[1].isdigit() else 0
+            if inherited:
+                print(f'INFO  this backend gives processes {inherited} seccomp filter(s) outside Docker, even with '
+                      'seccomp=unconfined; the bare "has a filter" observation cannot tell confinement apart here', flush=True)
+            require(counts['FAIL'] >= (4 if inherited else 5)
+                    and "seccomp=unconfined: Docker's outer syscall filter is disabled" in output
+                    and ('FAIL  namespace calls outside the approved set' in output if inherited
+                         else 'FAIL  a UID 1000 process outside Firefox' in output)
+                    and 'FAIL  outer filter refuses' in output,
                     'a container without the outer filter fails the confinement checks')
             counts, output = confinement(unapproved('builtin'))
             require(counts['FAIL'] == 1 and "daemon's default seccomp profile" in output and 'PASS  outer filter refuses' in output,
@@ -376,8 +573,8 @@ def main():
             counts, output = confinement(unapproved('apparmor', 'seccomp=' + str(profile), 'apparmor=unconfined'))
             require(counts['FAIL'] >= 1 and 'FAIL  browser does not opt out of confinement' in output,
                     'a container that opts out of AppArmor fails the confinement checks')
-            for name in extras:
-                command('docker', 'rm', '--force', name, env=env)
+            require(not fixture_paths.remove_containers(*extras, env=env),
+                    'the throwaway confinement containers were removed together with their anonymous volumes')
             del extras[:]
 
             # ---------------------------------------------------------------- probe isolation
@@ -522,8 +719,8 @@ def main():
                     "the capture saw the browser's DNS traffic, and none of it left the namespace: every packet stayed on the "
                     'loopback interface, between loopback addresses')
             print(f"INFO  DNS packets seen on the browser's loopback interface during those lookups: {len(dns)}", flush=True)
-            for name in extras:
-                command('docker', 'rm', '--force', name, env=env)
+            require(not fixture_paths.remove_containers(*extras, env=env),
+                    'the throwaway DNS containers were removed together with their anonymous volumes')
             del extras[:]
 
             reached = verify.execute('curl', '--disable', '--silent', '--show-error', '--fail', '--max-time', '10', '--noproxy', '',
@@ -535,12 +732,48 @@ def main():
                     'the blocklisted hostname for that same target was refused by the gateway and never reached it')
             tls = verify.execute('curl', '--disable', '--silent', '--show-error', '--fail', '--max-time', '10',
                                  '--noproxy', '', '--proxy', config.proxy, '--cacert', '/dev/stdin',
-                                 f'https://{public_ip}/tls-connect', input=(fixture / 'cert.pem').read_text(), config=config)
+                                 f'https://{public_ip}/tls-connect', input=(fixture / 'cert.pem').read_bytes(), config=config)
             require(tls.returncode == 0 and 'Local test page' in tls.stdout, 'HTTPS CONNECT reaches the local TLS fixture with certificate verification')
             marker = '/browser-' + token
             require(open_url.open_url('http://' + public_ip + marker, config.browser) == 0, 'URL opener sends a tab to Firefox')
             wait_for('Firefox loads the requested local page', lambda: any(r['path'] == marker and 'Firefox/' in r['agent'] for r in requests()), 30)
             require(not any(r['path'].startswith('/denied-') for r in requests()), 'denied requests never reach the live private target')
+
+            # A Firefox that is still starting is never sent a tab. On Windows (2026-11-13) a tab sent to the desktop's
+            # Firefox 0.2 s into its start-up started a second Firefox, which became the browser or left the desktop's
+            # unreachable, and the opener's timeout then ended it. Here the start-up is held still (FROZEN_FIREFOX).
+            def frozen_state(pid):
+                return json.loads(command('docker', 'exec', '-i', '--user', '1000:1000', config.browser, 'python3', '-c',
+                                          FROZEN_FIREFOX, 'check', str(pid), env=env).stdout)
+            setup = json.loads(command('docker', 'exec', '-i', '--user', '1000:1000', config.browser, 'python3', '-c',
+                                       FROZEN_FIREFOX, 'freeze', env=env, timeout=150).stdout)
+            print(f"INFO  held-Firefox setup attempts: {json.dumps(setup['attempts'])}", flush=True)
+            if setup['pid'] is None:
+                raise RuntimeError('fixture setup failure: a starting Firefox could not be held before it took its '
+                                   f"profile ({setup.get('problem') or setup['attempts']}); the opener was not run")
+            frozen, held = setup['pid'], frozen_state(setup['pid'])
+            if held['precondition'] is not None:
+                raise RuntimeError(f"fixture setup failure: {held['precondition']}; the opener was not run")
+            require(held['state'] == 'T' and not held['holds_profile'] and held['browsers'] == [frozen],
+                    'fixture: the restarted Firefox is stopped, runs as UID 1000, holds no profile lock the opener '
+                    'recognises, and is the only Firefox browser process')
+            resumed = None
+            try:
+                begun = time.monotonic()
+                refused = open_url.open_url('about:blank', config.browser)
+                took = time.monotonic() - begun
+                after = frozen_state(frozen)
+                require(refused != 0 and took < 10 and after['precondition'] is None,
+                        f'a Firefox that is still starting is not sent a tab, and the opener starts no Firefox ({took:.1f} s)')
+            finally:  # the held Firefox continues whatever happened above
+                resumed = command('docker', 'exec', '--user', '1000:1000', config.browser, 'kill', '-CONT', str(frozen),
+                                  env=env, check=False).returncode
+            require(resumed == 0, 'the held Firefox was allowed to continue')
+            wait_for('the same Firefox then holds its profile and accepts a blank tab',
+                     lambda: frozen_state(frozen)['holds_profile'] and open_url.open_url('about:blank', config.browser) == 0, 60)
+            final = frozen_state(frozen)
+            require(final['holds_profile'] and final['browsers'] == [frozen],
+                    'it holds its profile and is still the only Firefox browser process in the container')
             sentinel = '/config/integration-session-sentinel'
             verify.execute('touch', sentinel, config=config).check_returncode()
             command(*compose, 'stop', 'gateway', env=env)
@@ -558,10 +791,13 @@ def main():
             require(True, 'recreating the session discards the previous profile sentinel')
         finally:
             print('Cleaning up integration containers, networks and image...', flush=True)
-            for name in extras:
-                command('docker', 'rm', '--force', name, env=env, check=False)
+            leftover = fixture_paths.remove_containers(*extras, env=env, check=False)
             command(*compose, 'down', '--volumes', '--remove-orphans', env=env, timeout=120)
             command('docker', 'image', 'rm', image, env=env, timeout=60, check=False)
+        require(not leftover, 'no anonymous volume of a throwaway container is left behind')
+        # (another workload creating anonymous volumes on this daemon during the run would also be reported here)
+        require(not fixture_paths.anonymous_volumes(env) - volumes_before,
+                'no anonymous volume created while the suite ran is left behind')
     print('Integration checks passed.', flush=True)
     return 0
 

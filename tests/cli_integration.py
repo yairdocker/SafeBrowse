@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """Drive the real launcher against a disposable fixture: launch, resume, replace, tear down.
 
-Run:  python3 tests/cli_integration.py
+Run:  python3 tests/cli_integration.py       (Windows: & <python.exe> tests/cli_integration.py)
 
 The launcher's own code runs unchanged with real Docker, real readiness probes and real
 timing. Only the Session it acts on is replaced, in Python, with uniquely named fixture
 containers, networks, a temporary localhost port and a temporary state directory. No
 command-line flag or environment variable can select a fixture, and the fixture is
 checked before use so it cannot name the real session.
+
+On Windows the launcher runs with its real Windows host checks (elevation, the
+checkout boundary of the private fixture directory, Docker Desktop's local pipe),
+and the fixture certificate is made inside the fixture image, not by a host OpenSSL.
 """
 import ipaddress
 import json
@@ -21,13 +25,15 @@ import socket
 import stat
 import subprocess
 import sys
-import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "tests")]
-from integration import SERVER, command, replace_once, require, wait_for  # noqa: E402
+import fixture_paths  # noqa: E402
+from integration import SERVER, command, replace_once, require, wait_for, write  # noqa: E402
 import safebrowse  # noqa: E402
 import verify  # noqa: E402
+
+WINDOWS = sys.platform == "win32"
 
 PRODUCTION = safebrowse.Session()
 
@@ -36,7 +42,7 @@ PRODUCTION = safebrowse.Session()
 LOAD = '''import importlib.util, json, sys
 from pathlib import Path
 HERE = Path(__file__).resolve().parent
-settings = json.loads((HERE / "fixture.json").read_text())
+settings = json.loads((HERE / "fixture.json").read_bytes())
 def load(name, path):
     spec = importlib.util.spec_from_file_location(name, str(path))
     module = importlib.util.module_from_spec(spec)
@@ -95,6 +101,22 @@ def unused_subnets(env):
     return unused
 
 
+def private_credentials(path):
+    """Mode 0600 on POSIX; on Windows a protected DACL for only this user and SYSTEM, owned by this user."""
+    if not WINDOWS:
+        return stat.S_IMODE(path.stat().st_mode) == 0o600
+    user = safebrowse.windows_support.current_user_sid()
+    sddl = safebrowse.windows_support.security_descriptor_sddl(path)
+    return sddl.startswith(f"O:{user}D:P(") and fixture_paths.private_trustees(sddl) == {user, "SY"}
+
+
+class Elevated(safebrowse.WindowsPlatform):
+    """The real Windows host checks, as an elevated token would make them answer."""
+
+    def elevated(self):
+        return True
+
+
 def snapshot(*paths):
     """Size and modification time of files this test must never touch."""
     return {str(path): (path.stat().st_size, path.stat().st_mtime_ns) if path.exists() else None for path in paths}
@@ -104,6 +126,7 @@ def main():
     # Keep the test independent of the caller's Compose overrides and credentials.
     env = {k: v for k, v in os.environ.items() if not k.startswith("COMPOSE_")
            and k not in ("SANDBOX_USER", "SANDBOX_PASSWORD", "SANDBOX_SUBNET", "SQUID_CONFIG_PATH")}
+    print(f"INFO  Docker endpoint: {fixture_paths.pin_docker_endpoint(env)}", flush=True)
     major = int(command("docker", "version", "--format", "{{.Server.Version}}", env=env).stdout.split(".")[0])
     require(major >= 28, "Docker Engine supports isolated bridge mode (28+)")
     token = secrets.token_hex(5)
@@ -123,27 +146,24 @@ def main():
     real_state = (ROOT / ".env", ROOT / ".runtime/network.json", ROOT / ".runtime/squid.conf")
     before = snapshot(*real_state)
 
-    with tempfile.TemporaryDirectory(prefix=project + "-") as directory:
+    with fixture_paths.TemporaryDirectory(prefix=project + "-") as directory:
         fixture = Path(directory).resolve()
-        os.chmod(fixture, 0o755)  # bind-mounted fixture files must be readable by Squid's UID
+        if not WINDOWS:
+            os.chmod(fixture, 0o755)  # bind-mounted fixture files must be readable by Squid's UID
         for folder in ("policies", "gateway", "scripts", "security"):
             (fixture / folder).mkdir()
         # The seccomp profile sits beside the fixture's Compose file, as it does in the repository;
         # Compose reads it there. It is not mounted and .dockerignore keeps it out of the build.
+        # network.py imports windows_support (it uses it on Windows), so the fixture carries both.
         for name in ("Dockerfile", ".dockerignore", "policies/firefox-policies.json", "gateway/blocklist.txt",
-                     "scripts/network.py", "security/seccomp-firefox.json"):
+                     "scripts/network.py", "scripts/windows_support.py", "security/seccomp-firefox.json"):
             shutil.copyfile(ROOT / name, fixture / name)
-        squid = (ROOT / "gateway/squid.conf").read_text()
+        squid = (ROOT / "gateway/squid.conf").read_bytes().decode("utf-8")
         replace_once(squid, "acl sandbox src 172.28.0.0/24", "")  # the launcher's network.py must still find it
-        (fixture / "gateway/squid.conf").write_text(squid + "\nhosts_file /etc/squid/fixture-hosts\n")
-        (fixture / "hosts").write_text(f"{private_ip} private.safebrowse.test\n127.0.0.1 localtest.me\n"
-                                       f"{named_ip} ads.doubleclick.net\n{named_ip} allowed.safebrowse.test\n")
-        (fixture / "server.py").write_text(SERVER)
-        command("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-                "-subj", "/CN=SafeBrowse integration", "-addext", "subjectAltName=IP:" + public_ip,
-                "-keyout", str(fixture / "key.pem"), "-out", str(fixture / "cert.pem"))
-        # The fixture private key is ephemeral and is never used outside this test.
-        (fixture / "key.pem").chmod(0o644)
+        write(fixture / "gateway/squid.conf", squid + "\nhosts_file /etc/squid/fixture-hosts\n")
+        write(fixture / "hosts", f"{private_ip} private.safebrowse.test\n127.0.0.1 localtest.me\n"
+                                 f"{named_ip} ads.doubleclick.net\n{named_ip} allowed.safebrowse.test\n")
+        write(fixture / "server.py", SERVER)
 
         # The production direct topology and the service definitions it extends, with only
         # names, image tag and port changed, so the launcher still supplies the subnet,
@@ -155,16 +175,16 @@ def main():
                                                         ('- "127.0.0.1:3011:3001"', f'- "127.0.0.1:{port}:3001"'))),
                               ("docker-compose.yml", (("name: safebrowse_sandbox", f"name: {project}_sandbox"),
                                                       ("name: safebrowse_egress", f"name: {project}_egress")))):
-            compose_text = (ROOT / name).read_text()
+            compose_text = (ROOT / name).read_bytes().decode("utf-8")
             for old, new in changes:
                 compose_text = replace_line(compose_text, old, new)
-            (fixture / name).write_text(compose_text)
+            write(fixture / name, compose_text)
         # Local targets make request outcomes independent of public websites and DNS.
         server = {"image": image, "entrypoint": ["python3", "/fixture/server.py"],
                   "volumes": [{"type": "bind", "source": str(fixture), "target": "/fixture", "read_only": True}],
                   "tmpfs": ["/tmp"], "cap_drop": ["ALL"], "cap_add": ["NET_BIND_SERVICE"],
                   "security_opt": ["no-new-privileges:true"], "mem_limit": "128m", "pids_limit": 64}
-        (fixture / "fixture.yml").write_text(json.dumps({
+        write(fixture / "fixture.yml", json.dumps({
             "services": {
                 "named": dict(server, container_name=project + "-named",
                               networks={"egress_net": {"ipv4_address": named_ip}}),
@@ -190,7 +210,7 @@ def main():
             vpn_files=(str(fixture / "absent-vpn-topology.yml"),),  # this suite never selects VPN mode
             browser=project, gateway=project + "-gw", ui=project + "-ui", vpn=project + "-vpn",
             network=project + "_sandbox", egress=project + "_egress", ui_port=port, fixture_services=("fixture", "named"))
-        (fixture / "scripts/fixture.json").write_text(json.dumps({"scripts": str(ROOT / "scripts"), "runtime": {
+        write(fixture / "scripts/fixture.json", json.dumps({"scripts": str(ROOT / "scripts"), "runtime": {
             "browser": session.browser, "gateway": session.gateway, "ui": session.ui, "network": session.network,
             "vpn": session.vpn, "egress": session.egress, "gateway_networks": [project + "_private"],
             "proxy": "http://gateway:3128", "ui_port": str(port),
@@ -199,8 +219,8 @@ def main():
             "denied_urls": [u for u in verify.DENIED_URLS if "example.com:" not in u] +
                            [f"http://{private_ip}/denied-private", "http://private.safebrowse.test/denied-hostname",
                             f"http://{public_ip}:8080/denied-port", "http://ads.doubleclick.net/denied-blocklist"]}}))
-        (fixture / "scripts/verify.py").write_text(VERIFY_DRIVER)
-        (fixture / "scripts/open_url.py").write_text(OPEN_DRIVER)
+        write(fixture / "scripts/verify.py", VERIFY_DRIVER)
+        write(fixture / "scripts/open_url.py", OPEN_DRIVER)
 
         # Refuse to run unless everything the launcher will touch belongs to this fixture.
         compose = list(session.compose) + [value for name in session.direct_files for value in ("-f", name)]
@@ -249,10 +269,18 @@ def main():
                     and command("docker", "network", "inspect", session.network, env=env, check=False).returncode != 0)
 
         try:
+            # The fixture web server's certificate, made with the fixture image's own openssl. Building the
+            # image first changes nothing the launcher checks: its own build below finds it already built.
+            command(*compose, "build", env=dict(env, SANDBOX_PASSWORD="validation-only-not-a-session"), timeout=900)
+            fixture_paths.make_certificate(fixture, image, "SafeBrowse integration", public_ip, env)
             print("Refusals that must leave nothing behind...", flush=True)
             as_root = safebrowse.Host(session=session, environ=env, euid=lambda: 0)
             require(safebrowse.main(["run", "--fresh"], host=as_root) == 1 and untouched(),
                     "a root or sudo launch is refused before credentials, build, network or containers exist")
+            if WINDOWS:
+                elevated = safebrowse.Host(session=session, environ=env, platform=Elevated())
+                require(safebrowse.main(["run", "--fresh"], host=elevated) == 1 and untouched(),
+                        "an elevated Windows launch is refused before credentials, build, network or containers exist")
             blocklist = fixture / "gateway/blocklist.txt"
             accepted = blocklist.read_bytes()
             blocklist.write_bytes(accepted.replace(b"\n", b"\r\n"))
@@ -274,10 +302,10 @@ def main():
                     "a first session is a direct session: one session identifier on all three containers, no VPN container")
             require(not (fixture / ".runtime/vpn").exists(), "a direct session stores no VPN configuration")
             credentials = fixture / ".env"
-            user, password = safebrowse.parse_credentials(credentials.read_text())
-            require(stat.S_IMODE(credentials.stat().st_mode) == 0o600 and user == "sandbox" and len(password) == 32,
+            user, password = safebrowse.parse_credentials(credentials.read_bytes().decode("ascii"))
+            require(private_credentials(credentials) and user == "sandbox" and len(password) == 32,
                     "launcher generated private credentials in the fixture directory")
-            subnet = json.loads((fixture / ".runtime/network.json").read_text())["subnet"]
+            subnet = json.loads((fixture / ".runtime/network.json").read_bytes())["subnet"]
             live = json.loads(command("docker", "network", "inspect", session.network, env=env).stdout)[0]
             require([c["Subnet"] for c in live["IPAM"]["Config"]] == [subnet],
                     "running bridge uses the subnet the launcher selected and recorded")
@@ -294,7 +322,7 @@ def main():
             options = json.loads(command("docker", "inspect", "--format", "{{json .HostConfig.SecurityOpt}}",
                                          session.browser, env=env).stdout)
             require(len(options) == 2 and options[0] == "no-new-privileges:true" and options[1].startswith("seccomp={")
-                    and json.loads(options[1].split("=", 1)[1]) == json.loads((ROOT / "security/seccomp-firefox.json").read_text()),
+                    and json.loads(options[1].split("=", 1)[1]) == json.loads((ROOT / "security/seccomp-firefox.json").read_bytes()),
                     "the launched browser carries the approved seccomp profile, not seccomp=unconfined")
             control = in_browser("curl", "--disable", "--silent", "--fail", "--max-time", "10", "--noproxy", "",
                                  "--proxy", "http://gateway:3128", "http://allowed.safebrowse.test/allowed-hostname")
@@ -326,7 +354,7 @@ def main():
             require(replaced and not {line.split()[0] for line in replaced} & {line.split()[0] for line in original},
                     "fresh launch recreated every session container")
             require(in_browser("test", "!", "-e", sentinel).returncode == 0, "fresh launch discards the previous profile")
-            require(safebrowse.parse_credentials(credentials.read_text()) == (user, password),
+            require(safebrowse.parse_credentials(credentials.read_bytes().decode("ascii")) == (user, password),
                     "existing credentials are preserved across sessions")
             wait_for("Firefox loads the page requested on the fresh session", loaded(third), 30)
 
