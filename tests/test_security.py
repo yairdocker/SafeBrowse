@@ -29,9 +29,37 @@ spec = importlib.util.spec_from_file_location("host_baseline", ROOT / "tests/hos
 host_baseline = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(host_baseline)
 
+# Where the tests below say Docker is installed. host_baseline.py and pin.py start whatever
+# windows_support.host_executable("docker") returns: the bare name on POSIX, an absolute path found
+# on PATH on Windows. These tests replace that one function with a fixed answer (resolved_docker),
+# so what they expect depends on nothing of this host: not its platform, its PATH, a Docker
+# installation or what an earlier test resolved. The path is a Windows one, with spaces, that
+# exists nowhere; it is written here and never asked of the real resolver.
+DOCKER = r"C:\Program Files\Docker Desktop\resources\bin\docker.exe"
+HOST_EXECUTABLE = host_baseline.windows_support.host_executable
+
+
+def resolved_docker(owner, answer=DOCKER):
+    """Replace `owner`'s windows_support.host_executable for a `with` block: "docker" is `answer`, nothing else resolves.
+
+    An exception instance as `answer` is raised instead, as the real function raises when nothing is found.
+    """
+    def host_executable(name):
+        if name != "docker":
+            raise AssertionError("an unexpected host program was resolved: %r" % (name,))
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+    return patch.object(owner.windows_support, "host_executable", side_effect=host_executable)
+
 
 def result(stdout="", code=0):
     return subprocess.CompletedProcess([], code, stdout, "")
+
+
+def raw(stdout="", code=0):
+    """What subprocess.run itself returns when output is captured as bytes, as pin.py captures it."""
+    return subprocess.CompletedProcess([], code, stdout.encode("utf-8"), b"")
 
 
 NAMESPACES = result(json.dumps({"clone": "ok", "unshare": "ok", "settings": {"user.max_user_namespaces": "31880"}}))
@@ -127,7 +155,7 @@ class VerificationTests(unittest.TestCase):
         self.assertEqual(self.report.finish(), 2)
 
     def test_namespace_and_missing_addon_probes_do_not_pass(self):
-        policy = (ROOT / "policies/firefox-policies.json").read_text()
+        policy = (ROOT / "policies/firefox-policies.json").read_text(encoding="utf-8")
         responses = [result("", 125), result("[]"), result(policy), result("[]")]
         with patch.object(verify, "execute", side_effect=responses):
             verify.check_browser(self.report)
@@ -167,7 +195,7 @@ class VerificationTests(unittest.TestCase):
         self.assertEqual(json.loads(output.getvalue()), [{"seccomp": 2, "nnp": 1, "userns": None}])
 
     def test_disabled_addon_is_a_failure(self):
-        policy = (ROOT / "policies/firefox-policies.json").read_text()
+        policy = (ROOT / "policies/firefox-policies.json").read_text(encoding="utf-8")
         responses = [NAMESPACES, CONTENT, result(policy),
                      result('[{"active":false,"userDisabled":true,"appDisabled":false}]')]
         with patch.object(verify, "execute", side_effect=responses):
@@ -175,7 +203,7 @@ class VerificationTests(unittest.TestCase):
         self.assertEqual(self.report.finish(), 1)
 
     def test_policy_values_must_match_not_just_keys(self):
-        policy = json.loads((ROOT / "policies/firefox-policies.json").read_text())
+        policy = json.loads((ROOT / "policies/firefox-policies.json").read_text(encoding="utf-8"))
         policy["policies"]["Proxy"]["Locked"] = False
         responses = [NAMESPACES, CONTENT, result(json.dumps(policy)),
                      result('[{"active":true,"userDisabled":false,"appDisabled":false}]')]
@@ -184,7 +212,7 @@ class VerificationTests(unittest.TestCase):
         self.assertEqual(self.report.finish(), 1)
 
     def browser_checks(self, namespaces, content):
-        policy = (ROOT / "policies/firefox-policies.json").read_text()
+        policy = (ROOT / "policies/firefox-policies.json").read_text(encoding="utf-8")
         responses = [namespaces, content, result(policy), result('[{"active":true,"userDisabled":false,"appDisabled":false}]')]
         report = verify.Report()
         with patch.object(verify, "execute", side_effect=responses) as execute:
@@ -284,8 +312,8 @@ class IsolationTests(unittest.TestCase):
         self.assertGreater(self.check(), 0)
 
 
-APPROVED = json.loads((ROOT / "security/seccomp-firefox.json").read_text())
-UPSTREAM = json.loads((ROOT / "security/upstream/moby-seccomp-default.json").read_text())
+APPROVED = json.loads((ROOT / "security/seccomp-firefox.json").read_text(encoding="utf-8"))
+UPSTREAM = json.loads((ROOT / "security/upstream/moby-seccomp-default.json").read_text(encoding="utf-8"))
 DESKTOP = {"security": ["name=seccomp,profile=builtin", "name=cgroupns"], "os": "Docker Desktop"}
 UBUNTU = {"security": ["name=apparmor", "name=seccomp,profile=builtin", "name=cgroupns"], "os": "Ubuntu 24.04.3 LTS"}
 EXPECTED_CALLS = {"unshare_none": "EPERM", "personality": "EPERM", "clone3": "ENOSYS", "unshare_user": "EPERM",
@@ -331,7 +359,7 @@ class ConfinementTests(unittest.TestCase):
 
     def test_profile_is_compared_by_content_not_by_formatting(self):
         reordered = {key: APPROVED[key] for key in reversed(list(APPROVED))}
-        for text in (json.dumps(APPROVED, indent=4), json.dumps(reordered), (ROOT / "security/seccomp-firefox.json").read_text()):
+        for text in (json.dumps(APPROVED, indent=4), json.dumps(reordered), (ROOT / "security/seccomp-firefox.json").read_text(encoding="utf-8")):
             with self.subTest(length=len(text)):
                 self.options("no-new-privileges:true", "seccomp=" + text)
                 self.assertEqual(self.check(), {"PASS": 6, "FAIL": 0, "INCONCLUSIVE": 0})
@@ -396,7 +424,7 @@ class ConfinementTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             for name, text in (("missing.json", None), ("damaged.json", "{")):
                 if text is not None:
-                    (Path(temp) / name).write_text(text)
+                    (Path(temp) / name).write_text(text, encoding="utf-8", newline="\n")
                 counts = self.check(config=verify.DEFAULT._replace(seccomp_profile=Path(temp) / name))
                 self.assertEqual((counts["FAIL"], counts["INCONCLUSIVE"]), (0, 1))
                 self.assertNotIn("PASS  browser was created with exactly", self.output)
@@ -575,7 +603,7 @@ class ProbeIsolationTests(unittest.TestCase):
                      "working directory": (working / "colorsys.py", payload + "\n", {}, "import colorsys")}
             for name, (path, text, added, script) in cases.items():
                 with self.subTest(injection=name):
-                    path.write_text(text)
+                    path.write_text(text, encoding="utf-8", newline="\n")
                     try:
                         for flags, expected in ((("-c",), True), (verify.PROBE_PYTHON[1:], False)):
                             marker.unlink(missing_ok=True)
@@ -652,7 +680,7 @@ class ProbeIsolationTests(unittest.TestCase):
         self.assertEqual((state, detail.split(";")[0]), ("INCONCLUSIVE", "failed (clone: not attempted, unshare: not attempted)"))
 
     def test_malformed_browser_evidence_never_passes(self):
-        policy = (ROOT / "policies/firefox-policies.json").read_text()
+        policy = (ROOT / "policies/firefox-policies.json").read_text(encoding="utf-8")
         addon = '[{"active":true,"userDisabled":false,"appDisabled":false}]'
         content = [{"seccomp": 2, "nnp": 1, "userns": True}]
         for records in ([dict(content[0], seccomp=True)], [dict(content[0], seccomp=2.0)], [dict(content[0], nnp=True)],
@@ -733,8 +761,8 @@ class SeccompProfileTests(unittest.TestCase):
     def test_vendored_upstream_copy_is_the_recorded_revision(self):
         data = (ROOT / "security/upstream/moby-seccomp-default.json").read_bytes()
         self.assertEqual(hashlib.sha256(data).hexdigest(), "785b2429264afba4d594320337cb17f144f3c7d51585f9805eef72e28f4f9334")
-        self.assertIn("Apache License", (ROOT / "security/upstream/LICENSE").read_text())
-        provenance = (ROOT / "security/README.md").read_text()
+        self.assertIn("Apache License", (ROOT / "security/upstream/LICENSE").read_text(encoding="utf-8"))
+        provenance = (ROOT / "security/README.md").read_text(encoding="utf-8")
         for fact in ("seccomp/v0.2.4", "245180c51918481c0525424b3ee025d2b435d46c",
                      "785b2429264afba4d594320337cb17f144f3c7d51585f9805eef72e28f4f9334"):
             self.assertIn(fact, provenance)
@@ -780,13 +808,13 @@ class SeccompProfileTests(unittest.TestCase):
 
     def test_compose_selects_the_profile_without_mounting_or_building_it(self):
         # The browser is defined once, in the shared file; neither topology may restate or loosen it.
-        compose = (ROOT / "compose.services.yml").read_text()
+        compose = (ROOT / "compose.services.yml").read_text(encoding="utf-8")
         self.assertEqual(re.findall(r"^\s*- (seccomp\S*)$", compose, re.M), ["seccomp=./security/seccomp-firefox.json"])
         browser = compose[compose.index("\n  safebrowse:\n"):]
         self.assertNotIn("volumes:", browser)
         self.assertIn("seccomp=./security/seccomp-firefox.json", browser)
         for name in ("compose.services.yml", "docker-compose.yml", "docker-compose.vpn.yml"):
-            text = (ROOT / name).read_text()
+            text = (ROOT / name).read_text(encoding="utf-8")
             with self.subTest(file=name):
                 self.assertNotIn("unconfined", text)
                 self.assertNotIn("privileged", re.sub(r"(?m)#.*$", "", text))
@@ -795,10 +823,10 @@ class SeccompProfileTests(unittest.TestCase):
                     for key in ("security_opt", "volumes", "cap_add", "cap_drop", "tmpfs", "environment", "devices", "ports"):
                         self.assertNotIn(key + ":", section)
                     self.assertIn("service: safebrowse", section)
-        ignored = (ROOT / ".dockerignore").read_text().splitlines()
+        ignored = (ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
         self.assertIn("**", ignored)
         self.assertFalse([line for line in ignored if "security" in line])
-        self.assertNotIn("security", (ROOT / "Dockerfile").read_text().split("LABEL")[0].replace("security-relevant", ""))
+        self.assertNotIn("security", (ROOT / "Dockerfile").read_text(encoding="utf-8").split("LABEL")[0].replace("security-relevant", ""))
 
 
 UBUNTU_RELEASE = "Ubuntu 24.04.3 LTS"
@@ -815,11 +843,12 @@ class FakeDocker:
     an endpoint address to what the daemon behind it reports.
     """
     READ_ONLY = (["context", "show"], ["context", "inspect"], ["version"], ["info"], ["compose", "version"])
+    EXECUTABLE = DOCKER   # the only program this stands in for: the exact path the resolver was made to return
 
     def __init__(self, contexts=None, current="default", precedence="implementation", daemons=None, broken=()):
         self.contexts = dict({"default": LOCAL_SOCKET}, **(contexts or {}))
         self.current, self.precedence, self.daemons, self.broken = current, precedence, daemons or {}, set(broken)
-        self.calls, self.envs = [], []
+        self.calls, self.envs, self.started = [], [], []
 
     def selected(self, env):
         host, context = env.get("DOCKER_HOST"), env.get("DOCKER_CONTEXT")
@@ -836,12 +865,14 @@ class FakeDocker:
 
     def __call__(self, command, capture_output=False, text=False, timeout=None, env=None):
         args = list(command[1:])
-        assert command[0] == "docker" and capture_output and text, command
+        assert command[0] == self.EXECUTABLE, "not the resolved Docker executable: %r" % (command[0],)
+        assert capture_output and text, command
         assert timeout and timeout <= 60, "every Docker query must be bounded"
         assert env is not None, "every Docker query must be given the collector's environment"
         assert any(args[:len(prefix)] == prefix for prefix in self.READ_ONLY), "not a read-only query: %r" % (args,)
         self.calls.append(args)
         self.envs.append(env)
+        self.started.append(command[0])
         name, address = self.selected(env)
         fail, ok = subprocess.CompletedProcess(command, 1, "", "error"), lambda out: subprocess.CompletedProcess(command, 0, out, "")
         if args[:2] == ["context", "show"]:
@@ -878,13 +909,15 @@ class HostBaselineTests(unittest.TestCase):
                   "/proc/sys/kernel/apparmor_restrict_unprivileged_userns": "1"}
     REMOTE = ("ssh://admin@build-host.example", "tcp://192.0.2.10:2376", "tcp://127.0.0.1:2375", "tcp://localhost:2375",
               "npipe:////./pipe/docker_engine", "fd://", "https://192.0.2.10:2376")
+    docker = DOCKER   # what host_executable("docker") answers while the collector runs
 
     def collect(self, cli=None, environ=None, kernel="6.8.0-45-generic", machine="x86_64", sockets=("/var/run/docker.sock",),
                 files=None, euid=1001):
         """Run the real collector with the CLI, the platform and the filesystem replaced."""
         self.cli = cli or FakeDocker(daemons={LOCAL_SOCKET: daemon()})
         files = dict(self.HOST_FILES, **(files or {}))
-        with patch.object(host_baseline.subprocess, "run", side_effect=self.cli), \
+        with resolved_docker(host_baseline, self.docker), \
+                patch.object(host_baseline.subprocess, "run", side_effect=self.cli), \
                 patch.object(host_baseline.platform, "system", return_value="Linux"), \
                 patch.object(host_baseline.platform, "release", return_value=kernel), \
                 patch.object(host_baseline.platform, "machine", return_value=machine), \
@@ -910,6 +943,42 @@ class HostBaselineTests(unittest.TestCase):
         self.assertEqual([call[:2] for call in self.cli.calls if call[0] == "context"],
                          [["context", "show"], ["context", "inspect"]] * 2)
         self.assertLess(self.cli.calls.index(["context", "show"]), next(i for i, c in enumerate(self.cli.calls) if c[0] == "version"))
+
+    def test_every_query_starts_exactly_the_resolved_executable_whatever_this_host_would_resolve(self):
+        self.assertTrue(" " in DOCKER and DOCKER[1:3] == ":\\" and DOCKER.endswith("\\docker.exe"))
+        support = host_baseline.windows_support
+        remembered = dict(support.HOST_EXECUTABLES.found)
+
+        class Elsewhere:   # this process's own resolver, as a host with another Docker (or none) would leave it
+            def resolve(self, name):
+                raise AssertionError("the host's own resolver was consulted for %r" % (name,))
+        with patch.object(support, "HOST_EXECUTABLES", Elsewhere()):
+            for platform in ("win32", "linux", "darwin"):
+                with self.subTest(platform=platform), patch.object(sys, "platform", platform):
+                    self.assertEqual(self.problems(), [])
+                    self.assertEqual(len(self.cli.started), len(self.cli.calls))
+                    self.assertGreaterEqual(len(self.cli.started), 7)
+                    self.assertEqual(set(self.cli.started), {DOCKER})
+        # Nothing of the replacement is left for a later test: the function and what it remembers are as they were.
+        self.assertIs(support.host_executable, HOST_EXECUTABLE)
+        self.assertEqual(support.HOST_EXECUTABLES.found, remembered)
+
+    def test_the_fake_cli_rejects_every_executable_but_the_resolved_one(self):
+        query = dict(capture_output=True, text=True, timeout=30, env={})
+        self.assertEqual(FakeDocker()((DOCKER, "context", "show"), **query).returncode, 0)
+        wrong = ("docker", "docker.exe", r"C:\Windows\System32\docker.exe", r".\docker.exe", DOCKER.replace(" ", ""),
+                 DOCKER.replace("Docker Desktop", "Docker"), DOCKER.lower(), "/usr/bin/docker", "")
+        for executable in wrong:
+            with self.subTest(executable=executable):
+                cli = FakeDocker()
+                with self.assertRaisesRegex(AssertionError, "not the resolved Docker executable"):
+                    cli((executable, "context", "show"), **query)
+                self.assertEqual((cli.calls, cli.started), ([], []))
+        # The collector is held to it too: if it started anything other than what was resolved, the fake refuses.
+        for answer in ("docker", r"C:\Program Files\Other\docker.exe"):
+            with self.subTest(resolved=answer), patch.object(self, "docker", answer), self.assertRaises(AssertionError):
+                self.collect()
+            self.assertEqual(self.cli.calls, [])
 
     def test_socket_path_is_not_hard_coded(self):
         other = "unix:///run/docker-alt/engine.sock"
@@ -1067,11 +1136,20 @@ class HostBaselineTests(unittest.TestCase):
         self.assertProblem(problems, "changed during collection")
 
     def test_missing_or_hanging_docker_is_unresolved_and_never_accepted(self):
-        for error in (FileNotFoundError("docker"), subprocess.TimeoutExpired("docker", 30), PermissionError("docker")):
-            with self.subTest(error=type(error).__name__), patch.object(host_baseline.subprocess, "run", side_effect=error), \
+        absent = host_baseline.windows_support.ExecutableNotFoundError("docker.exe was not found")
+        for error, resolved in ((FileNotFoundError("docker"), DOCKER), (subprocess.TimeoutExpired("docker", 30), DOCKER),
+                                (PermissionError("docker"), DOCKER), (None, absent)):
+            label = type(error or resolved).__name__
+            with self.subTest(error=label), resolved_docker(host_baseline, resolved), \
+                    patch.object(host_baseline.subprocess, "run", side_effect=error) as run, \
                     patch.object(host_baseline.platform, "system", return_value="Linux"), \
                     patch.object(host_baseline, "read", side_effect=self.HOST_FILES.get):
                 facts = host_baseline.gather(environ={})
+                if error is None:   # no docker in any absolute PATH directory: nothing is started at all
+                    self.assertEqual(run.call_count, 0)
+                else:
+                    self.assertGreater(run.call_count, 0)
+                    self.assertEqual({call.args[0][0] for call in run.call_args_list}, {DOCKER})
                 self.assertEqual(facts["docker"], {"compose": None})
                 self.assertEqual((facts["endpoint"]["resolved"], facts["endpoint"]["transport"]), (False, None))
                 problems = host_baseline.baseline_problems(facts)
@@ -1137,18 +1215,44 @@ class HostBaselineTests(unittest.TestCase):
 
 
 class PinTests(unittest.TestCase):
+    @contextlib.contextmanager
+    def docker_cli(self, ref, resolved=DOCKER):
+        """pin.py's Docker CLI replaced, and its location fixed (resolved_docker): yields subprocess.run's stand-in."""
+        with resolved_docker(pin, resolved) as resolver, contextlib.redirect_stdout(io.StringIO()), \
+                patch.object(pin.subprocess, "run", return_value=raw(json.dumps([{"RepoDigests": [ref]}]))) as run:
+            yield run
+        self.assertEqual([call.args for call in resolver.call_args_list], [("docker",)] * resolver.call_count)
+        self.assertIs(pin.windows_support.host_executable, HOST_EXECUTABLE)   # the replacement ended with the block
+
     def test_refresh_pulls_even_when_local_tag_exists(self):
         ref = "ubuntu/squid@sha256:" + "a"*64
-        with patch.object(pin.subprocess, "run", return_value=result(json.dumps([{"RepoDigests": [ref]}]))) as mock:
+        with self.docker_cli(ref) as mock:
             self.assertEqual(pin.resolve("ubuntu/squid", True), ref)
-        self.assertEqual(mock.call_args_list[0].args[0], ["docker", "pull", "ubuntu/squid:latest"])
+        self.assertEqual(mock.call_args_list[0].args[0], [DOCKER, "pull", "ubuntu/squid:latest"])
+        # The pull and the inspection both start the one resolved executable, and nothing else is started.
+        self.assertEqual([call.args[0] for call in mock.call_args_list],
+                         [[DOCKER, "pull", "ubuntu/squid:latest"], [DOCKER, "image", "inspect", "ubuntu/squid:latest"]])
 
     def test_default_pinning_does_not_fetch(self):
         ref = "ubuntu/squid@sha256:" + "a"*64
-        with patch.object(pin.subprocess, "run", return_value=result(json.dumps([{"RepoDigests": [ref]}]))) as mock:
-            pin.resolve("ubuntu/squid", False)
+        with self.docker_cli(ref) as mock:
+            self.assertEqual(pin.resolve("ubuntu/squid", False), ref)
         self.assertEqual(mock.call_count, 1)
-        self.assertEqual(mock.call_args.args[0][:3], ["docker", "image", "inspect"])
+        self.assertEqual(mock.call_args.args[0][:3], [DOCKER, "image", "inspect"])
+        self.assertEqual(mock.call_args.args[0], [DOCKER, "image", "inspect", "ubuntu/squid:latest"])
+
+    def test_pinning_starts_whatever_was_resolved_and_nothing_when_nothing_was(self):
+        ref = "ubuntu/squid@sha256:" + "a"*64
+        for resolved in ("docker", "/usr/local/bin/docker", r"D:\Tools with spaces\docker.exe"):
+            for refresh, verbs in ((True, ["pull", "image"]), (False, ["image"])):
+                with self.subTest(resolved=resolved, refresh=refresh), self.docker_cli(ref, resolved) as mock:
+                    self.assertEqual(pin.resolve("ubuntu/squid", refresh), ref)
+                    self.assertEqual([call.args[0][:2] for call in mock.call_args_list], [[resolved, verb] for verb in verbs])
+        absent = pin.windows_support.ExecutableNotFoundError("docker.exe was not found")
+        for refresh in (True, False):
+            with self.subTest(refresh=refresh), self.docker_cli(ref, absent) as mock:
+                self.assertRaises(FileNotFoundError, pin.resolve, "ubuntu/squid", refresh)
+                self.assertEqual(mock.call_count, 0)   # not found: neither a pull nor an inspection is attempted
 
     def test_refresh_failure_leaves_all_files_unchanged(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -1172,8 +1276,8 @@ class PinTests(unittest.TestCase):
             with patch.object(pin, "resolve", side_effect=refs) as resolve, contextlib.redirect_stdout(io.StringIO()):
                 pin.pin(root, True)
             for ref, (_, name, _, _) in zip(refs, pin.IMAGES):
-                self.assertIn(ref, (root / name).read_text())
-                self.assertIn(ref, (root / "PINS.txt").read_text())
+                self.assertIn(ref, (root / name).read_text(encoding="utf-8"))
+                self.assertIn(ref, (root / "PINS.txt").read_text(encoding="utf-8"))
             self.assertFalse(list(root.glob(".pin-*")))
             # Every image was resolved, each with the tag the inventory names for it.
             self.assertEqual([call.args for call in resolve.call_args_list], [(repo, True, tag) for repo, _, _, tag in pin.IMAGES])
@@ -1187,11 +1291,11 @@ class PinTests(unittest.TestCase):
         tags = {repo: tag for repo, _, _, tag in pin.IMAGES}
         self.assertRegex(tags["qmcgaw/gluetun"], r"^v\d+\.\d+\.\d+$")
         ref = "qmcgaw/gluetun@sha256:" + "a"*64
-        with patch.object(pin.subprocess, "run", return_value=result(json.dumps([{"RepoDigests": [ref]}]))) as mock, \
-                contextlib.redirect_stdout(io.StringIO()):
+        with self.docker_cli(ref) as mock:
             self.assertEqual(pin.resolve("qmcgaw/gluetun", True, tags["qmcgaw/gluetun"]), ref)
         self.assertEqual([call.args[0][-1] for call in mock.call_args_list], ["qmcgaw/gluetun:" + tags["qmcgaw/gluetun"]] * 2)
-        self.assertIn(tags["qmcgaw/gluetun"], (ROOT / "docker-compose.vpn.yml").read_text())
+        self.assertEqual([call.args[0][0] for call in mock.call_args_list], [DOCKER] * 2)
+        self.assertIn(tags["qmcgaw/gluetun"], (ROOT / "docker-compose.vpn.yml").read_text(encoding="utf-8"))
         self.assertIn("release " + tags["qmcgaw/gluetun"], pin.manifest(["x"]))
 
     def test_inventory_is_complete_whatever_the_number_of_images(self):
@@ -1206,7 +1310,7 @@ class PinTests(unittest.TestCase):
                     verify.check_pins(report)
                 return report.counts
             self.assertEqual(counts()["FAIL"], 0)
-            original = {name: (root / name).read_text() for name in pin.SOURCES + ("PINS.txt",)}
+            original = {name: (root / name).read_text(encoding="utf-8") for name in pin.SOURCES + ("PINS.txt",)}
             cases = {
                 "an image nobody listed": ("docker-compose.vpn.yml", "\n  vpn:\n", "\n  extra:\n    image: example/unlisted:latest\n  vpn:\n"),
                 "a listed image in the wrong file": ("docker-compose.yml", "\n  gateway:\n", "\n  other:\n    image: ubuntu/squid:latest\n  gateway:\n"),
@@ -1217,9 +1321,9 @@ class PinTests(unittest.TestCase):
             for label, (name, old, new) in cases.items():
                 with self.subTest(case=label):
                     self.assertEqual(original[name].count(old), 1)
-                    (root / name).write_text(original[name].replace(old, new))
+                    (root / name).write_text(original[name].replace(old, new), encoding="utf-8", newline="\n")
                     self.assertGreater(counts()["FAIL"], 0)
-                    (root / name).write_text(original[name])
+                    (root / name).write_text(original[name], encoding="utf-8", newline="\n")
             self.assertEqual(counts()["FAIL"], 0)
 
     def test_missing_or_duplicate_reference_fails(self):
@@ -1234,12 +1338,14 @@ class PinTests(unittest.TestCase):
                 (root / name).write_bytes((ROOT / name).read_bytes())
             compose = root / "compose.services.yml"
             import re
-            compose.write_text(re.sub(r"ubuntu/squid@sha256:[a-f0-9]{64}", "ubuntu/squid:6.0", compose.read_text()))
+            compose.write_text(re.sub(r"ubuntu/squid@sha256:[a-f0-9]{64}", "ubuntu/squid:6.0", compose.read_text(encoding="utf-8")), encoding="utf-8", newline="\n")
             report = verify.Report()
             with patch.object(verify, "ROOT", root), contextlib.redirect_stdout(io.StringIO()):
                 verify.check_pins(report)
             self.assertGreater(report.counts["FAIL"], 0)
 
+    @unittest.skipIf(sys.platform == "win32", "the POSIX wrapper; test_wrappers.NativeCommandLineTests runs "
+                                              "safebrowse.ps1 pin --help from another directory")
     def test_source_files_are_resolved_independently_of_cwd(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(verify, "docker_json", side_effect=RuntimeError):
             # The wrapper resolves its own location, even from another cwd.

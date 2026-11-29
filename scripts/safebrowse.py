@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """SafeBrowse host launcher: run, stop, verify, logs and pin.
 
-The shell commands in the repository root are thin wrappers around this file.
-Every process is started through Host.run and every desktop probe through
-Host.fetch, so tests can record and replace all external actions.
+The shell commands in the repository root (and safebrowse.ps1 on Windows) are
+thin wrappers around this file. Every process is started through Host.run and
+every desktop probe through Host.fetch, so tests can record and replace all
+external actions. What differs between host platforms is kept small: the
+host checks in Platform/WindowsPlatform, and private files (.env and generated
+state), which go through windows_support's DACL operations on Windows and
+through modes and directory descriptors elsewhere.
 """
 import argparse
 import base64
@@ -27,6 +31,9 @@ if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 from open_url import validate_url  # pure validation; never contacts Docker
 import vpn  # WireGuard configuration as data; never contacts Docker either
+import windows_support  # Windows DACL-based private files; harmless to import elsewhere
+
+WINDOWS = sys.platform == "win32"
 
 # The launcher owns these Compose inputs; inherited values are ignored. Every other COMPOSE_*
 # variable is dropped as well, so the caller's shell cannot select another file, project or profile.
@@ -144,10 +151,25 @@ class Fatal(Exception):
 
 
 def run_command(args, env=None, cwd=None, capture=False, merge=False, timeout=None):
-    """The only place this module starts a process: an argument list, never a shell."""
-    return subprocess.run(list(args), env=env, cwd=cwd, timeout=timeout, text=True, errors="replace",
-                          stdout=subprocess.PIPE if capture else None,
-                          stderr=subprocess.STDOUT if capture and merge else subprocess.PIPE if capture else None)
+    """The only place this module starts a process: an argument list, never a shell.
+
+    Captured output is read as bytes and decoded as UTF-8 here, explicitly, so the
+    console code page of a Windows host never decides how Docker's output reads.
+    Output that is not captured goes straight to this process's own streams.
+
+    A program named without a directory (docker) is started from the path
+    windows_support.host_executable gives for it. On Windows that is an absolute
+    path found once in the absolute directories on PATH, never the current
+    directory, which CreateProcess would otherwise search first; `cwd` only
+    sets the child's directory. Elsewhere the name is passed on unchanged.
+    """
+    command = list(args)
+    command[0] = windows_support.host_executable(command[0])
+    result = subprocess.run(command, env=env, cwd=cwd, timeout=timeout,
+                            stdout=subprocess.PIPE if capture else None,
+                            stderr=subprocess.STDOUT if capture and merge else subprocess.PIPE if capture else None)
+    decode = (lambda data: None if data is None else data.decode("utf-8", "replace"))
+    return subprocess.CompletedProcess(result.args, result.returncode, decode(result.stdout), decode(result.stderr))
 
 
 HEADER_LIMIT = 65536
@@ -232,13 +254,109 @@ def desktop_ready(fetch, port, user, password):
         return False
 
 
+class Platform:
+    """Checks that only some hosts need. This one adds none: macOS and Linux keep the checks above as they were."""
+
+    def elevated(self):
+        """True when this process runs with an elevated Windows token. POSIX root is Host.euid's business."""
+        return False
+
+    def require_host(self, host, command):
+        """Refuse a host or checkout this platform's validation does not cover, before anything is changed."""
+
+    def select_endpoint(self, host):
+        """Establish the Docker endpoint before any daemon is contacted."""
+
+    def confirm_endpoint(self, host):
+        """After the daemon checks: the endpoint selection is still the one that was established."""
+
+
+class WindowsPlatform(Platform):
+    """Native Windows: token elevation, the validated runtime, the checkout boundary and the Docker endpoint.
+
+    The endpoint rules are scripts/windows_check.py's: only a named pipe on this
+    computer (npipe:////./pipe/<name>) is accepted, DOCKER_HOST and DOCKER_CONTEXT
+    must agree with what the docker CLI reports, and no daemon is queried through
+    an endpoint that has not been established. Once established, that pipe is
+    passed to every Docker process as DOCKER_HOST, so later commands cannot be
+    redirected by a context switch.
+    """
+
+    def __init__(self):
+        self.selection = self.environ = None
+
+    def elevated(self):
+        return windows_support.token_elevated()
+
+    def require_host(self, host, command):
+        import windows_check
+        native, process = windows_check.native_machine()
+        if native != "AMD64" or process not in ("native", "AMD64"):
+            raise Fatal(f"this computer is {native} and Python runs as {process}. SafeBrowse on Windows has only been "
+                        "validated on x64 (AMD64) Windows with a native x64 Python; nothing was changed.")
+        for result in windows_check.check_windows() + windows_check.check_python():
+            if result.status == "FAIL":
+                raise Fatal(f"{result.observed}. {result.action or ''} Nothing was changed.")
+        problems = [result for result in windows_check.check_checkout_integrity(host.session.root)
+                    if result.status == "FAIL"]
+        if problems:
+            findings = [f"{result.name}: {result.observed}" for result in problems if result.name != "integrity boundary"]
+            detail = "; ".join(findings) or problems[0].observed
+            raise Fatal(f"this checkout ({host.session.root}) is not a private checkout ({detail[:700]}). SafeBrowse "
+                        "keeps credentials and VPN keys in it, so accounts other than you, SYSTEM and Administrators "
+                        "must not be able to change or replace it or any directory above it. Nothing was changed. Run "
+                        "scripts\\windows_check.py for the details; it never changes permissions.")
+
+    def _docker(self, host):
+        import windows_check
+        environ = dict(self.environ)
+
+        def docker(*args):
+            try:
+                result = host.run(["docker", *args], env=environ, cwd=str(host.session.root), capture=True)
+            except windows_support.ExecutableNotFoundError as error:
+                raise Fatal(f"{error} No Docker daemon was contacted and nothing was changed. Install Docker "
+                            "Desktop, or put the directory that holds docker.exe on PATH as an absolute path, "
+                            "then rerun.") from None
+            except OSError:
+                return None
+            return windows_check.Output(result.returncode, result.stdout or "", result.stderr or "")
+        return docker
+
+    def select_endpoint(self, host):
+        import windows_check
+        if self.environ is None:
+            self.environ = dict(host.env)
+        selection = windows_check.select_endpoint(self._docker(host), self.environ)
+        summary, local = (None, False) if selection.refusal else windows_check.endpoint_summary(selection.host)
+        if not local:
+            reason = selection.refusal or summary
+            raise Fatal(f"the Docker endpoint is not established as Docker Desktop's local named pipe ({reason}). "
+                        "No Docker daemon was contacted and nothing was changed. "
+                        f"{selection.action or windows_check.ENDPOINT_ACTION}")
+        self.selection = selection
+        host.env.pop("DOCKER_CONTEXT", None)
+        host.env["DOCKER_HOST"] = selection.host
+
+    def confirm_endpoint(self, host):
+        import windows_check
+        if windows_check.select_endpoint(self._docker(host), self.environ) != self.selection:
+            raise Fatal("the Docker endpoint selection changed while SafeBrowse was checking the daemon; nothing was "
+                        "changed. Do not switch Docker contexts or DOCKER_* variables during a launch, then rerun.")
+
+
+def native_platform():
+    return WindowsPlatform() if WINDOWS else Platform()
+
+
 class Host:
-    """External boundaries: processes, the desktop probe, the environment and time."""
+    """External boundaries: processes, the desktop probe, the environment, time and host checks."""
 
     def __init__(self, session=None, run=run_command, fetch=desktop_status, environ=None,
-                 monotonic=time.monotonic, sleep=time.sleep, euid=None):
+                 monotonic=time.monotonic, sleep=time.sleep, euid=None, platform=None):
         self.session = session or Session()
         self.run, self.fetch, self.monotonic, self.sleep = run, fetch, monotonic, sleep
+        self.platform = platform or native_platform()
         # The effective user ID, or None where the platform has no such thing.
         self.euid = euid or getattr(os, "geteuid", lambda: None)
         inherited = dict(os.environ if environ is None else environ)
@@ -250,6 +368,8 @@ class Host:
     def command(self, args, **options):
         try:
             return self.run([str(arg) for arg in args], env=dict(self.env), cwd=str(self.session.root), **options)
+        except windows_support.ExecutableNotFoundError as error:
+            raise Fatal(f"{error} Install it, or put its directory on PATH as an absolute path, and retry.") from None
         except FileNotFoundError:
             raise Fatal(f"{Path(str(args[0])).name} is required. Install it and retry.") from None
         except OSError as error:
@@ -283,16 +403,21 @@ class Host:
         self.env["SQUID_CONFIG_PATH"] = str(self.session.root / ".runtime" / "squid.conf")
 
 
+def said(text):
+    """A user-facing message, with commands as this platform runs them (.\\safebrowse.ps1 run on Windows)."""
+    return windows_support.native_command_text(text) if WINDOWS else text
+
+
 def color(code, text):
     return f"\033[{code}m{text}\033[0m" if sys.stdout.isatty() else text
 
 
 def step(message):
-    print(f"{color(36, '==>')} {message}", flush=True)
+    print(said(f"{color(36, '==>')} {message}"), flush=True)
 
 
 def warn(message):
-    print(f"{color(33, 'WARNING')} {message}", flush=True)
+    print(said(f"{color(33, 'WARNING')} {message}"), flush=True)
 
 
 def captured(result):
@@ -327,7 +452,15 @@ def parse_credentials(text):
 
 
 def create_credentials(path):
-    """Create .env exclusively with mode 0600; an existing file or link is never replaced."""
+    """Create .env exclusively with mode 0600; an existing file or link is never replaced.
+
+    On Windows the file is created exclusively with a protected DACL for only this
+    user and SYSTEM, applied at creation and verified before the password is written.
+    """
+    if WINDOWS:
+        data = f"SANDBOX_USER=sandbox\nSANDBOX_PASSWORD={secrets.token_hex(16)}\n".encode("ascii")
+        windows_support.create_private_file(path, data)
+        return
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
         with os.fdopen(descriptor, "w", encoding="ascii", newline="\n") as file:
@@ -338,8 +471,40 @@ def create_credentials(path):
         raise
 
 
+def read_windows_credentials(path):
+    """.env's bytes on Windows, only if it is a private regular file in a private checkout. Never repaired."""
+    try:
+        return windows_support.read_private_file(path, max_size=4096)
+    except windows_support.InsecurePermissionsError:
+        raise Fatal(".env, or a directory above it, can be read, changed or replaced by accounts other than you, SYSTEM "
+                    "and Administrators, so the credentials in it may already be exposed. SafeBrowse did not read, "
+                    "change or print them, and nothing was changed. Use a private checkout (scripts\\windows_check.py "
+                    "names the accounts), or move .env away so that new credentials are generated; an existing "
+                    "session then needs --fresh.") from None
+    except windows_support.WindowsSecurityError as error:
+        problem = {"link": ".env must be a regular file, not a symlink or junction.",
+                   "reparse": ".env must be a regular file, not a reparse point.",
+                   "links": ".env must be a regular file with one name; it has other hard links.",
+                   "not-regular": ".env must be a regular file.",
+                   "too-large": ".env is too large to be SafeBrowse's credentials file."}.get(error.reason)
+        raise Fatal(problem or ".env could not be read safely: its path goes through a link or junction, or is not on "
+                    "a local NTFS drive. Nothing was changed.") from None
+    except OSError:
+        raise Fatal("could not read .env as a regular file.") from None
+
+
 def read_credentials(path):
-    """Refuse links and special files, restrict the file, then parse that same open file."""
+    """Refuse links and special files, restrict the file, then parse that same open file.
+
+    On Windows nothing is restricted: an .env that is not already private is refused.
+    """
+    if WINDOWS:
+        data = read_windows_credentials(path)
+        try:
+            return parse_credentials(data.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            raise Fatal(".env must contain unquoted SANDBOX_USER and SANDBOX_PASSWORD values only; "
+                        "shell syntax, whitespace and duplicate keys are rejected.") from None
     try:
         mode = os.lstat(path).st_mode
         if stat.S_ISLNK(mode):
@@ -375,6 +540,10 @@ def load_credentials(host, mode, create=True):
         step("First run: generating .env with a random UI password")
         try:
             create_credentials(path)
+        except windows_support.InsecurePermissionsError:
+            raise Fatal("could not create .env: the SafeBrowse directory or a directory above it can be changed or "
+                        "replaced by accounts other than you, SYSTEM and Administrators. Nothing was written. Use a "
+                        "private checkout; scripts\\windows_check.py names the accounts.") from None
         except OSError:
             raise Fatal(f"could not write .env - check permissions on {host.session.root}") from None
     user, password = read_credentials(path)
@@ -392,6 +561,11 @@ def require_unprivileged(host, command):
         raise Fatal(f"do not run '{command}' as root or with sudo; nothing was changed. SafeBrowse writes its "
                     "credentials, runtime state and image pins as your own user and reaches Docker with your "
                     "user's access (on Linux, membership of the docker group). Rerun it as that user.")
+    if host.platform.elevated():
+        raise Fatal(f"do not run '{command}' elevated (as administrator); nothing was changed. SafeBrowse writes its "
+                    "credentials, runtime state and image pins as your own user, with permissions only you hold, and "
+                    "reaches Docker Desktop with your user's access. Rerun it from a normal, non-elevated PowerShell "
+                    "window. Belonging to the Administrators group is fine; running elevated is not.")
 
 
 def check_security_inputs(host):
@@ -473,7 +647,7 @@ def parse_run(args):
         elif arg in ("--help", "-h"):
             return None
         else:
-            print(RUN_USAGE, file=sys.stderr)
+            print(said(RUN_USAGE), file=sys.stderr)
             raise Fatal("unknown argument; see usage above.")
     if config and mode != "vpn":
         raise Fatal("--vpn-config is only meaningful with --vpn mullvad; nothing was changed.")
@@ -485,6 +659,7 @@ def parse_run(args):
 
 def check_docker(host, action):
     step("Checking Docker")
+    host.platform.select_endpoint(host)  # on Windows: no daemon is contacted through an unestablished endpoint
     if host.docker("info", capture=True, merge=True).returncode:
         raise Fatal("Docker is installed but the daemon isn't answering. Start Docker Desktop, wait for the "
                     "whale icon to stop animating, then re-run this script.")
@@ -509,6 +684,7 @@ def check_docker(host, action):
     if 0 < memory < 5500000000:
         warn(f"Docker has {memory // 1024 ** 3} GiB of RAM; the sandbox alone is capped at 4 GiB.")
         warn("If Firefox dies on startup, raise it in Docker Desktop > Settings > Resources > Memory.")
+    host.platform.confirm_endpoint(host)
 
 
 # ---------------------------------------------------------------------------
@@ -931,6 +1107,7 @@ def run_session(host, options):
     action, url = options.action, options.url
     step("Checking prerequisites")
     require_unprivileged(host, "run")
+    host.platform.require_host(host, "run")
     if url is not None:
         try:
             validate_url(url)
@@ -975,7 +1152,7 @@ def run_session(host, options):
             warn(note)
         raise
     if code and note:
-        print(f"{note}\n", file=sys.stderr)  # the incomplete-verification message is already on stderr
+        print(said(f"{note}\n"), file=sys.stderr)  # the incomplete-verification message is already on stderr
     return code
 
 
@@ -984,7 +1161,7 @@ def finish_launch(host, mode, url, user, password):
     port = host.session.ui_port
     step("Waiting for the remote desktop (up to 3 minutes)")
     if not wait_until(host, 180, lambda: desktop_ready(host.fetch, port, user, password)):
-        print("\n" + color(33, "The desktop did not come up. Recent logs:") + "\n", flush=True)
+        print("\n" + color(33, "The desktop did not come up. Recent logs:") + "\n", flush=True)  # no command named
         host.compose("logs", "--tail", "40")
         raise Fatal("not ready in time. Check Firefox startup, UI authentication and the "
                     "Troubleshooting section of README.md.")
@@ -996,7 +1173,7 @@ def finish_launch(host, mode, url, user, password):
         raise Fatal("desktop is running but Firefox could not initialize; requested URL was not opened.")
     verification = host.script("verify.py", "--wait-browser").returncode
     if verification == 2:
-        print("\nVerification incomplete; requested URL was not opened. Run ./verify.sh or ./stop.sh.\n",
+        print(said("\nVerification incomplete; requested URL was not opened. Run ./verify.sh or ./stop.sh.\n"),
               file=sys.stderr)
         return 2
     if verification:
@@ -1010,7 +1187,7 @@ def finish_launch(host, mode, url, user, password):
         step("Requested URL sent to Firefox")
     route = "VPN: the gateway's only route out is the WireGuard tunnel" if mode == "vpn" else \
         "direct: the gateway uses this computer's own connection"
-    print(f"""
+    print(said(f"""
   {color(32, 'safebrowse is running; automated checks passed.')}
 
     URL       https://127.0.0.1:{port}/     (self-signed cert - accept the warning)
@@ -1021,7 +1198,7 @@ def finish_launch(host, mode, url, user, password):
   Next:  ./run.sh --resume --url https://example.com/   keep this session
          ./run.sh --fresh                               discard it and start fresh in the same mode
          ./stop.sh                                     destroy the session
-""", flush=True)
+"""), flush=True)
     return 0
 
 
@@ -1030,6 +1207,7 @@ def finish_launch(host, mode, url, user, password):
 # ---------------------------------------------------------------------------
 def stop_session(host):
     """Tear down in either mode, even if .env, the runtime state or the VPN configuration was lost. Creates nothing."""
+    host.platform.select_endpoint(host)  # never tear down through an endpoint that has not been established
     saved_network(host)
     host.env["SANDBOX_PASSWORD"] = TEARDOWN_PASSWORD
     try:
@@ -1044,20 +1222,20 @@ def stop_session(host):
     if remaining is None:
         remaining = ["(could not be checked)"]
     if remaining:
-        print(f"\n{color(31, 'ERROR')}  teardown ran, but these containers still exist: {', '.join(remaining)}. They "
-              "do not belong to this checkout's Compose project. Remove them with 'docker rm --force', then rerun "
-              "./stop.sh.\n", file=sys.stderr)
+        print(said(f"\n{color(31, 'ERROR')}  teardown ran, but these containers still exist: {', '.join(remaining)}. "
+                   "They do not belong to this checkout's Compose project. Remove them with 'docker rm --force', then "
+                   "rerun ./stop.sh.\n"), file=sys.stderr)
         return 1
     try:
         remaining = discard_configurations(host)
     except vpn.StorageError as error:
-        print(f"\n{color(31, 'ERROR')}  the session's containers and profile were removed, but generated VPN "
-              f"configuration could not be cleaned up. {error}\n", file=sys.stderr)
+        print(said(f"\n{color(31, 'ERROR')}  the session's containers and profile were removed, but generated VPN "
+                   f"configuration could not be cleaned up. {error}\n"), file=sys.stderr)
         return 1
     if remaining:
-        print(f"\n{color(31, 'ERROR')}  the session's containers and profile were removed, but generated VPN "
-              "configuration was not removed completely (see the warnings above). It may still hold a WireGuard "
-              "private key. Delete what is left by hand, then rerun ./stop.sh to confirm.\n", file=sys.stderr)
+        print(said(f"\n{color(31, 'ERROR')}  the session's containers and profile were removed, but generated VPN "
+                   "configuration was not removed completely (see the warnings above). It may still hold a WireGuard "
+                   "private key. Delete what is left by hand, then rerun ./stop.sh to confirm.\n"), file=sys.stderr)
         return 1
     print("==> Sandbox destroyed. Session containers, profile and any generated VPN configuration removed; "
           "this is not secure disk erasure.")
@@ -1096,38 +1274,43 @@ def main(argv=None, host=None):
             raise Fatal("Python %d.%d or newer is required; this is Python %d.%d. Nothing was changed."
                         % (MINIMUM_PYTHON + tuple(sys.version_info[:2])))
         if not argv or argv[0] in ("--help", "-h"):
-            print(USAGE, file=sys.stdout if argv else sys.stderr)
+            print(said(USAGE), file=sys.stdout if argv else sys.stderr)
             return 0 if argv else 1
         command, args = argv[0], argv[1:]
         if command == "run":
             options = parse_run(args)
             if options is None:
-                print(RUN_USAGE)
+                print(said(RUN_USAGE))
                 return 0
             return run_session(host or Host(), options)
         if command == "stop":
             if args:
-                print("Usage: ./stop.sh   (destroys the session; takes no arguments)",
+                print(said("Usage: ./stop.sh   (destroys the session; takes no arguments)"),
                       file=sys.stdout if args[0] in ("--help", "-h") else sys.stderr)
                 return 0 if args[0] in ("--help", "-h") else 1
             return stop_session(host or Host())
         if command == "logs":
             if len(args) > 1 or (args and not re.fullmatch(r"[1-9][0-9]*", args[0])):
-                print("Usage: ./logs.sh [positive line count]",
+                print(said("Usage: ./logs.sh [positive line count]"),
                       file=sys.stdout if args[0] in ("--help", "-h") else sys.stderr)
                 return 0 if args[0] in ("--help", "-h") else 1
-            return show_logs(host or Host(), args[0] if args else "50")
+            host = host or Host()
+            host.platform.select_endpoint(host)
+            return show_logs(host, args[0] if args else "50")
         if command in ("verify", "pin"):
             host = host or Host()
             # Pinning rewrites tracked files; verification only reads, so it stays available for diagnosis.
             if command == "pin" and not {"--help", "-h"} & set(args):
                 require_unprivileged(host, "pin")
+                host.platform.require_host(host, "pin")
+            if not {"--help", "-h"} & set(args):
+                host.platform.select_endpoint(host)  # both scripts reach Docker; never through an unknown endpoint
             # These scripts keep their own argument handling, guards and exit codes.
             return host.script(command + ".py", *args).returncode
-        print(USAGE, file=sys.stderr)
+        print(said(USAGE), file=sys.stderr)
         raise Fatal(f"unknown command {command!r}; see usage above.")
     except Fatal as error:
-        print(f"\n{color(31, 'ERROR')}  {error}\n", file=sys.stderr)
+        print(said(f"\n{color(31, 'ERROR')}  {error}\n"), file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         return 130

@@ -12,17 +12,54 @@ import subprocess
 import sys
 import tempfile
 import threading
+import types
 import unittest
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "tests")]
 import test_launch as base  # noqa: E402  the launcher harness: Recorder, LauncherCase
+import fixture_paths  # noqa: E402
+import test_vpn_capture as capture_fixtures  # noqa: E402  the scripted Docker and its packets
 import verify  # noqa: E402
 import vpn  # noqa: E402
+import vpn_capture  # noqa: E402
 
 safebrowse = base.safebrowse
 COMPOSE, DOWN, SESSION_ID = base.COMPOSE, base.DOWN, base.SESSION_ID
+WINDOWS, said, ws = base.WINDOWS, base.said, base.ws
+link_directory, remove_link, is_link = fixture_paths.link_directory, fixture_paths.remove_link, fixture_paths.is_link
+
+
+def link_entry(path, target):
+    """A link at `path` to the file `target`. Windows: a file symlink needs a privilege these tests never use, so
+    where it cannot be made the link is a junction (to the target's directory); both are refused as links."""
+    try:
+        Path(path).symlink_to(target)
+    except OSError:
+        if not WINDOWS:
+            raise
+        link_directory(path, Path(target).parent)
+
+
+def remove_entry(path):
+    """Remove whatever is at `path` without following it: a link or junction itself, a directory, or a file."""
+    path = Path(path)
+    if is_link(path):
+        remove_link(path)
+    elif path.is_dir():
+        path.rmdir()
+    else:
+        path.unlink()
+
+
+def host_source(*parts, root=None):
+    """A bind source as Docker reports it for a file of this checkout: the host path itself. On Windows that
+    is the absolute Windows path, as Docker Desktop 4.99 reports it."""
+    if WINDOWS:
+        return str(__import__("pathlib").PureWindowsPath(root or verify.DEFAULT.root, *parts))
+    return (root or "/home/user/safebrowse") + "/" + "/".join(parts)
 DIRECT, VPN = ("docker-compose.yml",), ("docker-compose.vpn.yml",)
 
 
@@ -154,7 +191,7 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(vpn.parse(text, allow_private_endpoint=True).endpoint, "198.18.0.20")
         # Nothing on the command line or in the environment can turn it on.
         self.assertFalse(safebrowse.Session().private_vpn_endpoint)
-        source = (ROOT / "scripts/safebrowse.py").read_text()
+        source = (ROOT / "scripts/safebrowse.py").read_text(encoding="utf-8")
         self.assertEqual(source.count("private_vpn_endpoint"), 3)  # the Session field and its two uses
         self.assertNotIn("environ", source[source.index("def choose_tunnel"):source.index("def check_model")])
 
@@ -309,7 +346,7 @@ iptables -I FORWARD 1 -j DROP
     def test_compose_inputs_carry_no_key(self):
         tunnel = vpn.parse(export(interface="MTU = 1380\n", peer=f"PresharedKey = {new_key()}\nPersistentKeepalive = 25\n"))
         settings = vpn.environment(tunnel, Path("/tmp/x"))
-        self.assertEqual(settings, {"SAFEBROWSE_VPN_DIR": "/tmp/x", "SAFEBROWSE_VPN_MTU": "1380", "SAFEBROWSE_VPN_KEEPALIVE": "25s",
+        self.assertEqual(settings, {"SAFEBROWSE_VPN_DIR": str(Path("/tmp/x")), "SAFEBROWSE_VPN_MTU": "1380", "SAFEBROWSE_VPN_KEEPALIVE": "25s",
                                     "SAFEBROWSE_VPN_FINGERPRINT": vpn.fingerprint(tunnel)})
         self.assertRegex(settings["SAFEBROWSE_VPN_FINGERPRINT"], r"^[0-9a-f]{64}$")
         self.assertEqual(vpn.environment(self.tunnel, "d")["SAFEBROWSE_VPN_KEEPALIVE"], "0")
@@ -336,10 +373,10 @@ class BoundedCallTests(unittest.TestCase):
 
 class SecretFileTests(unittest.TestCase):
     def setUp(self):
-        self.root = Path(tempfile.mkdtemp(prefix="safebrowse-vpn-unit-")).resolve()
+        self.root = Path(fixture_paths.mkdtemp("safebrowse-vpn-unit-")).resolve()
         self.addCleanup(__import__("shutil").rmtree, self.root, True)
         self.source = self.root / "mullvad.conf"
-        self.source.write_text(export())
+        self.source.write_text(export(), encoding="utf-8", newline="\n")
         self.source.chmod(0o600)
         self.tunnel = vpn.parse(export())
 
@@ -347,18 +384,26 @@ class SecretFileTests(unittest.TestCase):
         return stat.S_IMODE(os.lstat(path).st_mode)
 
     def test_source_is_read_but_never_changed(self):
-        self.source.chmod(0o644)
-        before = (self.source.read_bytes(), self.mode(self.source), self.source.stat().st_mtime_ns)
+        if WINDOWS:
+            fixture_paths.icacls(self.source, "/grant", "*S-1-5-32-545:(R)")   # Users may read it
+        else:
+            self.source.chmod(0o644)
+        before = (self.source.read_bytes(), fixture_paths.permissions(self.source), self.source.stat().st_mtime_ns)
         text, notices = vpn.read_source(self.source)
         self.assertEqual(text, export())
         self.assertIn("readable by other users", notices[0])
-        self.assertEqual((self.source.read_bytes(), self.mode(self.source), self.source.stat().st_mtime_ns), before)
-        self.source.chmod(0o600)
+        self.assertNotIn("chmod", notices[0] if WINDOWS else "")
+        self.assertEqual((self.source.read_bytes(), fixture_paths.permissions(self.source),
+                          self.source.stat().st_mtime_ns), before)
+        if WINDOWS:
+            fixture_paths.icacls(self.source, "/remove:g", "*S-1-5-32-545")
+        else:
+            self.source.chmod(0o600)
         self.assertEqual(vpn.read_source(self.source)[1], ())
 
     def test_links_and_non_regular_sources_are_rejected(self):
         link, directory, fifo = self.root / "link.conf", self.root / "dir.conf", self.root / "fifo.conf"
-        link.symlink_to(self.source)
+        link_entry(link, self.source)
         directory.mkdir()
         cases = [(link, "symbolic link"), (directory, "not a regular file"), (self.root / "absent.conf", "could not be opened")]
         if hasattr(os, "mkfifo"):
@@ -381,47 +426,55 @@ class SecretFileTests(unittest.TestCase):
             finally:
                 os.umask(old)
         self.assertEqual(directory, self.root / ".runtime/vpn" / SESSION_ID)
-        self.assertEqual((self.mode(self.root / ".runtime/vpn"), self.mode(directory), self.mode(directory / "wg0.conf")),
-                         (0o700, 0o700, 0o600))
-        self.assertEqual((directory / "wg0.conf").read_text(), vpn.render(self.tunnel))
+        fixture_paths.assert_private_file(self, self.root / ".runtime/vpn", directory=True)
+        fixture_paths.assert_private_file(self, directory, directory=True)
+        fixture_paths.assert_private_file(self, directory / "wg0.conf")
+        self.assertEqual((directory / "wg0.conf").read_text(encoding="utf-8"), vpn.render(self.tunnel))
         self.assertEqual(sorted(p.name for p in directory.iterdir()), ["wg0.conf"])
         # A second session never reuses or overwrites the first one's directory.
         other = self.tunnel._replace(endpoint="185.213.154.69")
         with self.assertRaises(FileExistsError):
             vpn.stage(self.root, SESSION_ID, other)
-        self.assertEqual((directory / "wg0.conf").read_text(), vpn.render(self.tunnel))
+        self.assertEqual((directory / "wg0.conf").read_text(encoding="utf-8"), vpn.render(self.tunnel))
         second = vpn.stage(self.root, "f" * 16, other)
         self.assertEqual(vpn.sessions(self.root), [SESSION_ID, "f" * 16])
-        self.assertNotEqual((second / "wg0.conf").read_text(), (directory / "wg0.conf").read_text())
+        self.assertNotEqual((second / "wg0.conf").read_text(encoding="utf-8"), (directory / "wg0.conf").read_text(encoding="utf-8"))
 
     def test_rules_are_replaced_atomically_and_stay_private(self):
         directory = vpn.stage(self.root, SESSION_ID, self.tunnel)
         vpn.write_rules(self.root, SESSION_ID, "172.31.0.0/24", self.tunnel)
         vpn.write_rules(self.root, SESSION_ID, "172.31.1.0/24", self.tunnel)
-        self.assertEqual((directory / "post-rules.txt").read_text(), vpn.firewall_rules("172.31.1.0/24", self.tunnel))
-        self.assertEqual(self.mode(directory / "post-rules.txt"), 0o600)
+        self.assertEqual((directory / "post-rules.txt").read_text(encoding="utf-8"), vpn.firewall_rules("172.31.1.0/24", self.tunnel))
+        fixture_paths.assert_private_file(self, directory / "post-rules.txt")
         self.assertEqual(sorted(p.name for p in directory.iterdir()), ["post-rules.txt", "wg0.conf"])
-        # A leftover or planted temporary name is replaced, never followed.
+        # A leftover or planted temporary name is replaced, never followed: a link, or another name for someone's file.
         target = self.root / "elsewhere"
-        target.write_text("untouched")
-        (directory / ".post-rules.txt.new").symlink_to(target)
-        vpn.write_rules(self.root, SESSION_ID, "172.31.2.0/24", self.tunnel)
-        self.assertEqual(target.read_text(), "untouched")
-        self.assertFalse((directory / "post-rules.txt").is_symlink())
+        target.write_text("untouched", encoding="utf-8", newline="\n")
+        planted = [lambda: link_entry(directory / ".post-rules.txt.new", target)]
+        if WINDOWS:
+            planted.append(lambda: os.link(target, directory / ".post-rules.txt.new"))
+        for plant in planted:
+            plant()
+            vpn.write_rules(self.root, SESSION_ID, "172.31.2.0/24", self.tunnel)
+            self.assertEqual(target.read_text(encoding="utf-8"), "untouched")
+            self.assertFalse(is_link(directory / "post-rules.txt"))
+            self.assertEqual(os.stat(directory / "post-rules.txt").st_nlink, 1)
+            self.assertEqual(sorted(p.name for p in directory.iterdir()), ["post-rules.txt", "wg0.conf"])
+            fixture_paths.assert_private_file(self, directory / "post-rules.txt")
         # Rules are only ever written into a session that was staged.
         self.assertRaisesRegex(vpn.ConfigError, "is missing", vpn.write_rules, self.root, "f" * 16, "172.31.2.0/24", self.tunnel)
 
     def test_unsafe_store_locations_are_refused(self):
         elsewhere = self.root / "elsewhere"
         elsewhere.mkdir()
-        (self.root / ".runtime").symlink_to(elsewhere)
+        link_directory(self.root / ".runtime", elsewhere)
         self.assertRaisesRegex(vpn.StorageError, r"^\.runtime is a symbolic link", vpn.stage, self.root, SESSION_ID, self.tunnel)
-        (self.root / ".runtime").unlink()
+        remove_link(self.root / ".runtime")
         (self.root / ".runtime").mkdir(mode=0o755)
-        (self.root / ".runtime/vpn").symlink_to(elsewhere)
+        link_directory(self.root / ".runtime/vpn", elsewhere)
         self.assertRaisesRegex(vpn.StorageError, r"^\.runtime/vpn is a symbolic link", vpn.stage, self.root, SESSION_ID, self.tunnel)
         self.assertEqual(list(elsewhere.iterdir()), [])
-        (self.root / ".runtime/vpn").unlink()
+        remove_link(self.root / ".runtime/vpn")
         for session in ("", "../../etc", "0123456789ABCDEF", "0123456789abcde", "0123456789abcdef0", "none"):
             with self.subTest(session=session):
                 self.assertRaisesRegex(vpn.ConfigError, "session identifier", vpn.stage, self.root, session, self.tunnel)
@@ -432,7 +485,7 @@ class SecretFileTests(unittest.TestCase):
         expected = vpn.fingerprint(self.tunnel)
         self.assertEqual(vpn.load(self.root, SESSION_ID, expected), self.tunnel._replace(notices=()))
         path = directory / "wg0.conf"
-        intact = path.read_text()
+        intact = path.read_text(encoding="utf-8")
         for damaged in (intact.replace("AllowedIPs = 0.0.0.0/0", "AllowedIPs = 0.0.0.0/0,::/0"), intact + "PostUp = id\n",
                         intact.replace("\n", "\r\n"), intact + "\n", intact.replace("[Peer]", "[Peer]\n# note"), "", "garbage",
                         intact.replace("185.213.154.68", "10.0.0.5"), "\xff"):
@@ -443,14 +496,21 @@ class SecretFileTests(unittest.TestCase):
                 # Even a caller holding the damaged file's own hash gets nothing that is not canonical.
                 own = __import__("hashlib").sha256(damaged.encode("latin-1")).hexdigest()
                 self.assertRaises(vpn.ConfigError, vpn.load, self.root, SESSION_ID, own)
-        path.write_text(intact)
+        path.write_text(intact, encoding="utf-8", newline="\n")
         for missing in ("", None, "0" * 63, "G" * 64, expected.upper(), expected + "0", "sha256:" + expected):
             self.assertRaisesRegex(vpn.ConfigError, "does not record which configuration", vpn.load, self.root, SESSION_ID, missing)
         path.unlink()
         self.assertRaisesRegex(vpn.ConfigError, "is missing", vpn.load, self.root, SESSION_ID, expected)
-        path.symlink_to(self.source)
+        link_entry(path, self.source)
         self.assertRaisesRegex(vpn.StorageError, "wg0.conf is a symbolic link", vpn.load, self.root, SESSION_ID, expected)
-        self.assertEqual(self.source.read_text(), export())
+        if WINDOWS:
+            # Another name for a file is refused as well: it could be someone else's file under this name.
+            remove_link(path)
+            os.link(self.source, path)
+            self.assertRaisesRegex(vpn.StorageError, "wg0.conf has more than one hard link", vpn.load, self.root,
+                                   SESSION_ID, expected)
+            path.unlink()
+        self.assertEqual(self.source.read_text(encoding="utf-8"), export())
         for session in ("manual", "", "../x"):
             self.assertRaisesRegex(vpn.ConfigError, "session identifier", vpn.load, self.root, session, expected)
 
@@ -461,12 +521,12 @@ class SecretFileTests(unittest.TestCase):
         self.assertEqual(vpn.discard(self.root, keep=("f" * 16,)), [])
         self.assertEqual(vpn.sessions(self.root), ["f" * 16])
         # A file SafeBrowse did not write is left alone, and the incomplete cleanup is reported.
-        (second / "notes.txt").write_text("mine")
+        (second / "notes.txt").write_text("mine", encoding="utf-8", newline="\n")
         (session, reason), = vpn.discard(self.root)
         self.assertEqual(session, "f" * 16)
         self.assertIn("1 entry that SafeBrowse did not create", reason)
         self.assertNotIn("notes.txt", reason)   # a file name someone else chose is never echoed
-        self.assertEqual({p.name: p.read_text() for p in second.iterdir()}, {"notes.txt": "mine"})
+        self.assertEqual({p.name: p.read_text(encoding="utf-8") for p in second.iterdir()}, {"notes.txt": "mine"})
         self.assertFalse(vpn.remove(self.root, "f" * 16))
         (second / "notes.txt").unlink()
         self.assertTrue(vpn.remove(self.root, "f" * 16))
@@ -475,31 +535,41 @@ class SecretFileTests(unittest.TestCase):
         # A link named like a session is never entered, and names outside the pattern are not touched.
         outside = self.root / "outside"
         outside.mkdir()
-        (outside / "wg0.conf").write_text("keep")
-        (self.root / ".runtime/vpn" / ("e" * 16)).symlink_to(outside)
+        (outside / "wg0.conf").write_text("keep", encoding="utf-8", newline="\n")
+        link_directory(self.root / ".runtime/vpn" / ("e" * 16), outside)
         (self.root / ".runtime/vpn/keep-me").mkdir()
         (session, reason), = vpn.discard(self.root)
         self.assertEqual(session, "e" * 16)
         self.assertIn("is a symbolic link", reason)
-        self.assertEqual((outside / "wg0.conf").read_text(), "keep")
-        self.assertTrue((self.root / ".runtime/vpn" / ("e" * 16)).is_symlink())
+        self.assertEqual((outside / "wg0.conf").read_text(encoding="utf-8"), "keep")
+        self.assertTrue(is_link(self.root / ".runtime/vpn" / ("e" * 16)))
         self.assertTrue((self.root / ".runtime/vpn/keep-me").is_dir())
         self.assertRaisesRegex(vpn.StorageError, "is a symbolic link", vpn.sessions, self.root)   # never "no VPN session"
-        self.assertEqual(self.source.read_text(), export())
+        self.assertEqual(self.source.read_text(encoding="utf-8"), export())
         self.assertEqual(vpn.sessions(self.root / "nowhere"), [])
 
 
 def snapshot(path):
-    """Everything under `path` without following links: {relative name: (kind, mode, content or link target)}."""
-    found = {}
-    for current, directories, files in os.walk(path):
-        for name in directories + files:
-            entry = Path(current) / name
+    """Everything under `path` without following links: {relative name: (kind, permissions, content or link target)}.
+
+    Links and (on Windows) junctions are recorded and never entered. Permissions are the mode bits
+    on POSIX and the owner and DACL on Windows.
+    """
+    found, pending = {}, [Path(path)]
+    while pending:
+        try:
+            entries = sorted(pending.pop().iterdir())
+        except PermissionError:
+            continue  # a directory that cannot be listed is recorded by its parent, as os.walk would
+        for entry in entries:
             status = os.lstat(entry)
-            if stat.S_ISLNK(status.st_mode):
+            if is_link(entry):
                 detail = ("link", os.readlink(entry))
             elif stat.S_ISREG(status.st_mode):
-                detail = ("file", stat.S_IMODE(status.st_mode), entry.read_bytes())
+                detail = ("file", fixture_paths.permissions(entry), entry.read_bytes())
+            elif stat.S_ISDIR(status.st_mode):
+                detail = ("directory", fixture_paths.permissions(entry))
+                pending.append(entry)
             else:
                 detail = ("other", stat.S_IFMT(status.st_mode), stat.S_IMODE(status.st_mode))
             found[str(entry.relative_to(path))] = detail
@@ -510,7 +580,7 @@ class StorageBoundaryTests(unittest.TestCase):
     """stage, load, sessions, write_rules, remove and discard all stop at one checked boundary below the checkout."""
 
     def setUp(self):
-        self.base = Path(tempfile.mkdtemp(prefix="safebrowse-vpn-boundary-")).resolve()
+        self.base = Path(fixture_paths.mkdtemp("safebrowse-vpn-boundary-")).resolve()
         self.addCleanup(self.clean)
         self.root, self.elsewhere = self.base / "checkout", self.base / "elsewhere"
         self.root.mkdir()
@@ -520,14 +590,14 @@ class StorageBoundaryTests(unittest.TestCase):
         # Real VPN storage that belongs to something else: another checkout, or a backup.
         vpn.stage(self.elsewhere, SESSION_ID, self.tunnel)
         vpn.write_rules(self.elsewhere, SESSION_ID, SUBNET, self.tunnel)
-        (self.elsewhere / "sentinel.txt").write_text("outside")
+        (self.elsewhere / "sentinel.txt").write_text("outside", encoding="utf-8", newline="\n")
         (self.elsewhere / "sentinel.txt").chmod(0o640)
         self.outside = snapshot(self.elsewhere)
 
     def clean(self):
         for current, directories, _ in os.walk(self.base):
             for name in directories:
-                if not (Path(current) / name).is_symlink():
+                if not is_link(Path(current) / name) and not WINDOWS:
                     os.chmod(Path(current) / name, 0o700)
         __import__("shutil").rmtree(self.base, True)
 
@@ -564,69 +634,71 @@ class StorageBoundaryTests(unittest.TestCase):
 
     def test_reported_reproductions_no_longer_delete_or_hide_anything(self):
         # 1. .runtime is a link to a directory holding vpn/<session>/wg0.conf and post-rules.txt: discard deleted them.
-        (self.root / ".runtime").symlink_to(self.elsewhere / ".runtime")
+        link_directory(self.root / ".runtime", self.elsewhere / ".runtime")
         self.assertRaises(vpn.StorageError, vpn.discard, self.root)
         self.assertEqual(snapshot(self.elsewhere), self.outside)
-        (self.root / ".runtime").unlink()
+        remove_link(self.root / ".runtime")
         # 2. .runtime/vpn is a link to existing VPN storage: sessions() said there was none.
         (self.root / ".runtime").mkdir(mode=0o755)
-        (self.root / ".runtime/vpn").symlink_to(self.elsewhere / ".runtime/vpn")
+        link_directory(self.root / ".runtime/vpn", self.elsewhere / ".runtime/vpn")
         self.assertRaises(vpn.StorageError, vpn.sessions, self.root)
         self.assertEqual(snapshot(self.elsewhere), self.outside)
 
     def test_a_link_at_any_directory_level_is_refused_by_every_operation(self):
-        (self.root / ".runtime").symlink_to(self.elsewhere / ".runtime")
+        link_directory(self.root / ".runtime", self.elsewhere / ".runtime")
         self.assertAllRefuse(r"^\.runtime is a symbolic link")
-        (self.root / ".runtime").unlink()
+        remove_link(self.root / ".runtime")
         (self.root / ".runtime").mkdir(mode=0o755)
-        (self.root / ".runtime/vpn").symlink_to(self.elsewhere / ".runtime/vpn")
+        link_directory(self.root / ".runtime/vpn", self.elsewhere / ".runtime/vpn")
         self.assertAllRefuse(r"^\.runtime/vpn is a symbolic link")
-        (self.root / ".runtime/vpn").unlink()
+        remove_link(self.root / ".runtime/vpn")
         (self.root / ".runtime/vpn").mkdir(mode=0o700)
-        (self.root / ".runtime/vpn" / SESSION_ID).symlink_to(self.elsewhere / ".runtime/vpn" / SESSION_ID)
+        link_directory(self.root / ".runtime/vpn" / SESSION_ID, self.elsewhere / ".runtime/vpn" / SESSION_ID)
         # Staging another session does not go through the link, and a session is never staged over it.
         self.assertAllRefuse(rf"^\.runtime/vpn/{SESSION_ID} is a symbolic link", skip=("stage", "discard"))
         self.assertRaises(FileExistsError, vpn.stage, self.root, SESSION_ID, self.tunnel)
         (session, reason), = vpn.discard(self.root)     # reported as not cleaned up, and left exactly as it was
         self.assertEqual(session, SESSION_ID)
         self.assertIn("is a symbolic link", reason)
-        self.assertTrue((self.root / ".runtime/vpn" / SESSION_ID).is_symlink())
+        self.assertTrue(is_link(self.root / ".runtime/vpn" / SESSION_ID))
         self.assertEqual(snapshot(self.elsewhere), self.outside)
 
     def test_dangling_links_are_unsafe_storage_not_missing_storage(self):
         nowhere = self.base / "nowhere"
-        (self.root / ".runtime").symlink_to(nowhere)
+        link_directory(self.root / ".runtime", nowhere)
         self.assertAllRefuse(r"^\.runtime is a symbolic link")
         self.assertFalse(nowhere.exists())                  # nothing was created through the link either
-        (self.root / ".runtime").unlink()
+        remove_link(self.root / ".runtime")
         (self.root / ".runtime").mkdir(mode=0o755)
-        (self.root / ".runtime/vpn").symlink_to(nowhere)
+        link_directory(self.root / ".runtime/vpn", nowhere)
         self.assertAllRefuse(r"^\.runtime/vpn is a symbolic link")
-        (self.root / ".runtime/vpn").unlink()
+        remove_link(self.root / ".runtime/vpn")
         (self.root / ".runtime/vpn").mkdir(mode=0o700)
-        (self.root / ".runtime/vpn" / SESSION_ID).symlink_to(nowhere)
+        link_directory(self.root / ".runtime/vpn" / SESSION_ID, nowhere)
         self.assertAllRefuse(rf"^\.runtime/vpn/{SESSION_ID} is a symbolic link", skip=("stage", "discard"))
         self.assertEqual([session for session, _ in vpn.discard(self.root)], [SESSION_ID])
         self.assertFalse(nowhere.exists())
 
     def test_non_directories_and_unsafe_file_types_are_refused(self):
-        (self.root / ".runtime").write_text("a file")
+        (self.root / ".runtime").write_text("a file", encoding="utf-8", newline="\n")
         self.assertAllRefuse(r"^\.runtime is not a directory")
         (self.root / ".runtime").unlink()
         (self.root / ".runtime").mkdir(mode=0o755)
-        (self.root / ".runtime/vpn").write_text("a file")
+        (self.root / ".runtime/vpn").write_text("a file", encoding="utf-8", newline="\n")
         self.assertAllRefuse(r"^\.runtime/vpn is not a directory")
         (self.root / ".runtime/vpn").unlink()
         (self.root / ".runtime/vpn").mkdir(mode=0o700)
-        (self.root / ".runtime/vpn" / SESSION_ID).write_text("a file")
+        (self.root / ".runtime/vpn" / SESSION_ID).write_text("a file", encoding="utf-8", newline="\n")
         self.assertAllRefuse(rf"^\.runtime/vpn/{SESSION_ID} is not a directory", skip=("stage", "discard"))
         self.assertEqual([session for session, _ in vpn.discard(self.root)], [SESSION_ID])
-        self.assertEqual((self.root / ".runtime/vpn" / SESSION_ID).read_text(), "a file")
+        self.assertEqual((self.root / ".runtime/vpn" / SESSION_ID).read_text(encoding="utf-8"), "a file")
         (self.root / ".runtime/vpn" / SESSION_ID).unlink()
         # The generated files themselves: a link to someone else's file, a directory, a FIFO.
         directory = self.local()
         target = self.elsewhere / ".runtime/vpn" / SESSION_ID / "wg0.conf"
-        kinds = {"is a symbolic link": lambda path: path.symlink_to(target), "is not a regular file": lambda path: path.mkdir()}
+        kinds = {"is a symbolic link": lambda path: link_entry(path, target), "is not a regular file": lambda path: path.mkdir()}
+        if WINDOWS:
+            kinds["has more than one hard link"] = lambda path: os.link(target, path)
         if hasattr(os, "mkfifo"):
             kinds["is not a regular file "] = lambda path: os.mkfifo(path)
         for phrase, make in kinds.items():
@@ -640,13 +712,13 @@ class StorageBoundaryTests(unittest.TestCase):
                     self.assertRaisesRegex(vpn.StorageError, f"{name} {phrase.strip()}", within, 5, vpn.sessions, self.root)
                     if name == "wg0.conf":
                         self.assertRaisesRegex(vpn.StorageError, phrase.strip(), vpn.load, self.root, SESSION_ID, self.expected)
-                    path.rmdir() if path.is_dir() and not path.is_symlink() else path.unlink()
+                    remove_entry(path)
                     path.write_bytes(original)
                     path.chmod(0o600)
         self.assertEqual(snapshot(self.elsewhere), self.outside)
         # Deleting a session removes a link itself and never what it points to.
         (directory / "wg0.conf").unlink()
-        (directory / "wg0.conf").symlink_to(target)
+        link_entry(directory / "wg0.conf", target)
         self.assertEqual(vpn.discard(self.root), [])
         self.assertFalse(directory.exists())
         self.assertEqual(snapshot(self.elsewhere), self.outside)
@@ -712,6 +784,98 @@ class StorageBoundaryTests(unittest.TestCase):
         (directory / "wg0.conf").chmod(0o600)
         self.assertEqual(vpn.sessions(self.root), [SESSION_ID])
 
+    @unittest.skipUnless(WINDOWS, "Windows security descriptors")
+    def test_another_owner_is_refused_at_every_level_on_windows(self):
+        """The Windows counterpart of the ownership test: an owner other than you, as the descriptor reports it."""
+        directory = self.local()
+        real = ws._descriptor_from_handle
+
+        def foreign(label):
+            target = str(self.root / label.replace("/", "\\"))
+
+            def describe(handle, path=None):
+                found = real(handle, path)
+                return found._replace(owner="S-1-5-21-1000000001-2000000002-3000000003-4242") if path == target else found
+            return patch.object(ws, "_descriptor_from_handle", describe)
+
+        for label in (".runtime", ".runtime/vpn", f".runtime/vpn/{SESSION_ID}"):
+            with self.subTest(label=label), foreign(label):
+                skip = ("stage", "discard") if label.endswith(SESSION_ID) else ()
+                self.assertAllRefuse("^" + re.escape(label) + " belongs to another user", skip=skip)
+                if skip:
+                    (session, reason), = vpn.discard(self.root)
+                    self.assertIn("belongs to another user", reason)
+                    self.assertEqual(sorted(p.name for p in directory.iterdir()), ["post-rules.txt", "wg0.conf"])
+        with foreign(f".runtime/vpn/{SESSION_ID}/wg0.conf"):
+            self.assertRaisesRegex(vpn.StorageError, "wg0.conf belongs to another user", vpn.load, self.root, SESSION_ID, self.expected)
+            self.assertRaisesRegex(vpn.StorageError, "wg0.conf belongs to another user", vpn.sessions, self.root)
+        self.assertEqual(vpn.load(self.root, SESSION_ID, self.expected), self.tunnel._replace(notices=()))
+
+    @unittest.skipUnless(WINDOWS, "Windows security descriptors")
+    def test_access_for_other_accounts_is_refused_and_never_repaired_on_windows(self):
+        """The Windows counterpart of the mode test: ACEs that let other accounts in, as they really are on disk."""
+        directory = self.local()
+        runtime, storage = self.root / ".runtime", self.root / ".runtime/vpn"
+        user = ws.current_user_sid()
+        cases = [(runtime, ("/grant", "*S-1-5-32-545:(M)"), r"^\.runtime can be changed by other users", ()),
+                 (runtime, ("/grant", "*S-1-1-0:(DC)"), r"^\.runtime can be changed by other users", ()),
+                 (storage, ("/grant", "*S-1-5-32-545:(R)"), r"^\.runtime/vpn can be read or changed by other users", ()),
+                 (directory, ("/grant", "*S-1-5-11:(RX)"),
+                  rf"^\.runtime/vpn/{SESSION_ID} can be read or changed by other users", ("stage", "discard")),
+                 (storage, ("/deny", f"*{user}:(X)"), r"^\.runtime/vpn could not be opened as a directory", ()),
+                 (directory, ("/deny", f"*{user}:(X)"), rf"^\.runtime/vpn/{SESSION_ID} could not be opened",
+                  ("stage", "discard"))]
+        for path, change, phrase, skip in cases:
+            with self.subTest(path=path.name, change=change):
+                original = ws.security_descriptor_sddl(path).replace("D:PAI(", "D:P(")
+                fixture_paths.icacls(path, *change)
+                try:
+                    changed = ws.security_descriptor_sddl(path)
+                    self.assertAllRefuse(phrase, skip=skip)
+                    if skip:
+                        self.assertEqual([session for session, _ in vpn.discard(self.root)], [SESSION_ID])
+                    self.assertEqual(ws.security_descriptor_sddl(path), changed)   # never quietly repaired
+                finally:
+                    fixture_paths.icacls(path, "/remove:g" if change[0] == "/grant" else "/remove:d",
+                                         change[1].split(":")[0])
+                # icacls marks the DACL auto-inherited (AI) when it rewrites it; owner and ACEs are what matter.
+                self.assertEqual(ws.security_descriptor_sddl(path).replace("D:PAI(", "D:P("), original)
+                self.assertEqual(sorted(p.name for p in directory.iterdir()), ["post-rules.txt", "wg0.conf"])
+        for grant in ("*S-1-5-32-545:(R)", "*S-1-1-0:(W)", "*S-1-5-11:(M)"):
+            with self.subTest(file_grant=grant):
+                fixture_paths.icacls(directory / "wg0.conf", "/grant", grant)
+                changed = ws.security_descriptor_sddl(directory / "wg0.conf")
+                self.assertRaisesRegex(vpn.StorageError, "wg0.conf can be read or changed by other users", vpn.load,
+                                       self.root, SESSION_ID, self.expected)
+                self.assertRaises(vpn.StorageError, vpn.sessions, self.root)
+                self.assertEqual(ws.security_descriptor_sddl(directory / "wg0.conf"), changed)
+                fixture_paths.icacls(directory / "wg0.conf", "/remove:g", grant.split(":")[0])
+        self.assertEqual(vpn.sessions(self.root), [SESSION_ID])
+
+    @unittest.skipUnless(WINDOWS, "Windows directory handles")
+    def test_checked_directories_cannot_be_swapped_while_in_use_on_windows(self):
+        """The Windows counterpart of the anchoring test: a checked directory is held open without delete sharing,
+        so it cannot be renamed or replaced by a junction while the operation runs, and the write lands inside it."""
+        directory = self.local()
+        real = vpn.write_private
+        attempts = []
+
+        def swap_then_write(checked, name, text):
+            for path in (directory, directory.parent, self.root / ".runtime"):
+                try:
+                    path.rename(path.with_name(path.name + "-moved"))
+                    attempts.append(("renamed", path.name))
+                except PermissionError:
+                    attempts.append(("refused", path.name))
+            return real(checked, name, text)
+        with patch.object(vpn, "write_private", swap_then_write):
+            vpn.write_rules(self.root, SESSION_ID, "172.31.77.0/24", self.tunnel)
+        self.assertEqual(attempts, [("refused", SESSION_ID), ("refused", "vpn"), ("refused", ".runtime")])
+        self.assertEqual((directory / "post-rules.txt").read_text(encoding="utf-8"), vpn.firewall_rules("172.31.77.0/24", self.tunnel))
+        self.assertEqual(snapshot(self.elsewhere), self.outside)
+        for name in ("resolve(", "realpath", "rmtree", "os.walk"):
+            self.assertNotIn(name, (ROOT / "scripts/vpn.py").read_text(encoding="utf-8"))
+
     def test_ordinary_missing_storage_means_no_vpn_session_and_is_not_an_error(self):
         for prepare in (lambda: None, lambda: (self.root / ".runtime").mkdir(mode=0o755), lambda: (self.root / ".runtime/vpn").mkdir(mode=0o700)):
             prepare()
@@ -725,14 +889,14 @@ class StorageBoundaryTests(unittest.TestCase):
                 self.assertEqual(snapshot(self.root), before)     # looking creates nothing
         self.assertEqual(vpn.sessions(self.base / "no-such-checkout"), [])
         # Files that are not SafeBrowse's (a Finder .DS_Store, a note) do not make storage unsafe or get deleted.
-        (self.root / ".runtime/vpn/.DS_Store").write_text("finder")
-        (self.root / ".runtime/network.json").write_text("{}")
+        (self.root / ".runtime/vpn/.DS_Store").write_text("finder", encoding="utf-8", newline="\n")
+        (self.root / ".runtime/network.json").write_text("{}", encoding="utf-8", newline="\n")
         self.assertEqual(vpn.sessions(self.root), [])
         directory = self.local()
         self.assertEqual(vpn.sessions(self.root), [SESSION_ID])
         self.assertEqual(vpn.discard(self.root), [])
         self.assertFalse(directory.exists())
-        self.assertEqual((self.root / ".runtime/vpn/.DS_Store").read_text(), "finder")
+        self.assertEqual((self.root / ".runtime/vpn/.DS_Store").read_text(encoding="utf-8"), "finder")
 
     def test_operations_stay_inside_the_directory_that_was_checked(self):
         """The directory is opened once and used by descriptor, so swapping the path afterwards changes nothing."""
@@ -749,10 +913,10 @@ class StorageBoundaryTests(unittest.TestCase):
             return real(checked, name, text)
         with patch.object(vpn, "write_private", swap_then_write):
             vpn.write_rules(self.root, SESSION_ID, "172.31.77.0/24", self.tunnel)
-        self.assertEqual((moved / "post-rules.txt").read_text(), vpn.firewall_rules("172.31.77.0/24", self.tunnel))
+        self.assertEqual((moved / "post-rules.txt").read_text(encoding="utf-8"), vpn.firewall_rules("172.31.77.0/24", self.tunnel))
         self.assertEqual(snapshot(self.elsewhere), self.outside)
         for name in ("resolve(", "realpath", "rmtree", "os.walk"):
-            self.assertNotIn(name, (ROOT / "scripts/vpn.py").read_text())
+            self.assertNotIn(name, (ROOT / "scripts/vpn.py").read_text(encoding="utf-8"))
 
     def test_path_based_fallback_applies_the_same_checks(self):
         """Where directory-relative operations are unavailable, every level is still checked before use."""
@@ -763,7 +927,7 @@ class StorageBoundaryTests(unittest.TestCase):
             self.assertEqual(vpn.discard(self.root), [])
             self.assertFalse(directory.exists())
             (self.root / ".runtime/vpn").rmdir()
-            (self.root / ".runtime/vpn").symlink_to(self.elsewhere / ".runtime/vpn")
+            link_directory(self.root / ".runtime/vpn", self.elsewhere / ".runtime/vpn")
             self.assertAllRefuse(r"^\.runtime/vpn is a symbolic link")
 
 
@@ -771,7 +935,7 @@ class ModeCase(base.LauncherCase):
     def setUp(self):
         super().setUp()
         self.config = self.root / "mullvad.conf"
-        self.config.write_text(export())
+        self.config.write_text(export(), encoding="utf-8", newline="\n")
         self.config.chmod(0o600)
         (self.root / "security").mkdir()
         (self.root / "security/gluetun-auth.toml").write_bytes((ROOT / "security/gluetun-auth.toml").read_bytes())
@@ -782,7 +946,7 @@ class ModeCase(base.LauncherCase):
         directory = vpn.stage(self.root, session, vpn.parse(export()))
         vpn.write_rules(self.root, session, "172.31.9.0/24", vpn.parse(export()))
         if text is not None:
-            (directory / "wg0.conf").write_text(text)
+            (directory / "wg0.conf").write_text(text, encoding="utf-8", newline="\n")
         self.stored = sorted(set(self.stored) | {session})
         return directory
 
@@ -894,9 +1058,10 @@ class ModeSelectionTests(ModeCase):
         up = outcome.recorder.env_of(COMPOSE + ["up", "-d"])
         self.assertEqual((up["SAFEBROWSE_SESSION"], up["SAFEBROWSE_VPN_DIR"], up["SAFEBROWSE_VPN_MTU"], up["SAFEBROWSE_VPN_KEEPALIVE"]),
                          (stored[0], str(directory), "1320", "0"))
-        self.assertEqual({stat.S_IMODE(p.stat().st_mode) for p in directory.iterdir()}, {0o600})
-        self.assertEqual((directory / "post-rules.txt").read_text(), vpn.firewall_rules("172.31.0.0/24", vpn.parse(export())))
-        self.assertEqual(self.config.read_text(), export())
+        for path in directory.iterdir():
+            fixture_paths.assert_private_file(self, path)
+        self.assertEqual((directory / "post-rules.txt").read_text(encoding="utf-8"), vpn.firewall_rules("172.31.0.0/24", vpn.parse(export())))
+        self.assertEqual(self.config.read_text(encoding="utf-8"), export())
         self.assertEqual(outcome.calls[-1], ["open_url.py", "https://example.com/"])
         self.assertLess(outcome.calls.index(["verify.py", "--wait-browser"]), len(outcome.calls) - 1)
 
@@ -914,10 +1079,10 @@ class ModeSelectionTests(ModeCase):
 
     def test_rejected_configuration_changes_nothing(self):
         hooked, link = self.root / "hooked.conf", self.root / "link.conf"
-        hooked.write_text(export(interface="PostUp = id\n"))
-        link.symlink_to(self.config)
-        (self.root / "host.conf").write_text(export(endpoint="se-got-wg-001.relays.mullvad.net:51820"))
-        (self.root / "private.conf").write_text(export(endpoint="10.0.0.5:51820"))
+        hooked.write_text(export(interface="PostUp = id\n"), encoding="utf-8", newline="\n")
+        link_entry(link, self.config)
+        (self.root / "host.conf").write_text(export(endpoint="se-got-wg-001.relays.mullvad.net:51820"), encoding="utf-8", newline="\n")
+        (self.root / "private.conf").write_text(export(endpoint="10.0.0.5:51820"), encoding="utf-8", newline="\n")
         self.store()
         for name, phrase in (("hooked.conf", "command hook"), ("link.conf", "symbolic link"), ("absent.conf", "could not be opened"),
                              ("host.conf", "literal IPv4"), ("private.conf", "not a public"), ("gateway", "not a regular file")):
@@ -933,7 +1098,7 @@ class ModeSelectionTests(ModeCase):
 
     def test_failed_preparation_keeps_the_existing_session_and_its_configuration(self):
         self.store()
-        original = (self.root / ".runtime/vpn" / SESSION_ID / "wg0.conf").read_text()
+        original = (self.root / ".runtime/vpn" / SESSION_ID / "wg0.conf").read_text(encoding="utf-8")
 
         def gateway_keeps_a_network(model):
             model["services"]["gateway"]["networks"] = {"egress_net": None}
@@ -988,7 +1153,7 @@ class ModeSelectionTests(ModeCase):
                 self.assertIn("xisting session was not discarded", outcome.stderr)
                 self.assertEqual(outcome.recorder.compose("down") + outcome.recorder.compose("up"), [])
                 self.assertEqual(self.stored_now(), [SESSION_ID])  # the staged replacement is gone, the original intact
-                self.assertEqual((self.root / ".runtime/vpn" / SESSION_ID / "wg0.conf").read_text(), original)
+                self.assertEqual((self.root / ".runtime/vpn" / SESSION_ID / "wg0.conf").read_text(encoding="utf-8"), original)
                 self.assertNoKey(outcome)
 
     def test_vpn_launch_requires_the_reviewed_control_server_lock(self):
@@ -997,15 +1162,15 @@ class ModeSelectionTests(ModeCase):
         self.store()
         for label, damage in (("missing", lambda: lock.unlink()), ("crlf", lambda: lock.write_bytes(reviewed.replace(b"\n", b"\r\n"))),
                               ("opened up", lambda: lock.write_bytes(reviewed.replace(b"GET /v1/version", b"PUT /v1/vpn/status"))),
-                              ("a link", lambda: (lock.unlink(), lock.symlink_to(self.config)))):
+                              ("a link", lambda: (lock.unlink(), link_entry(lock, self.config)))):
             with self.subTest(case=label):
                 damage()
                 outcome = self.launch("--fresh", "--vpn", "mullvad", "--vpn-config", str(self.config), existing=True, mode="vpn")
                 self.assertEqual(outcome.code, 1)
                 self.assertIn("control server would not be locked. Nothing was changed", outcome.stderr)
                 self.assertSessionUntouched(outcome)
-                if lock.is_symlink() or lock.exists():
-                    lock.unlink()
+                if is_link(lock) or lock.exists():
+                    remove_entry(lock)
                 lock.write_bytes(reviewed)
         # A direct session does not depend on the file.
         lock.unlink()
@@ -1041,7 +1206,7 @@ class ModeSelectionTests(ModeCase):
         def answer(recorder, call):
             if call[:3] == COMPOSE + ["up"]:
                 directory = Path(recorder.env["SAFEBROWSE_VPN_DIR"])
-                seen.append((recorder.env["SANDBOX_SUBNET"], (directory / "post-rules.txt").read_text()))
+                seen.append((recorder.env["SANDBOX_SUBNET"], (directory / "post-rules.txt").read_text(encoding="utf-8")))
             return recorder_answer(recorder, call)
         with patch.object(base.Recorder, "answer", answer):
             outcome = self.launch("--vpn", "mullvad", "--vpn-config", str(self.config), overlaps=1)
@@ -1134,8 +1299,8 @@ class ResumeTests(ModeCase):
                     outcome = self.launch(*arguments, **settings)
                     self.assertEqual(outcome.code, 1)
                     self.assertIn(phrase, outcome.stderr)
-                    self.assertIn("./run.sh --fresh --direct", outcome.stderr)
-                    self.assertIn("./stop.sh still removes it", outcome.stderr)
+                    self.assertIn(said("./run.sh --fresh --direct"), outcome.stderr)
+                    self.assertIn(said("./stop.sh still removes it"), outcome.stderr)
                     self.assertSessionUntouched(outcome)
         # With an explicit target mode, a fresh launch may replace such a session.
         outcome = self.launch("--fresh", "--direct", existing=True, mode="legacy")
@@ -1217,7 +1382,7 @@ class FreshTests(ModeCase):
                 outcome = self.launch(*arguments)
                 self.assertEqual(outcome.code, 1)
                 self.assertIn("SafeBrowse will not guess", outcome.stderr)
-                self.assertIn("./run.sh --direct", outcome.stderr)
+                self.assertIn(said("./run.sh --direct"), outcome.stderr)
                 self.assertSessionUntouched(outcome)
         outcome = self.launch("--direct")
         self.assertEqual(outcome.code, 0, outcome.stderr)
@@ -1237,7 +1402,7 @@ class LifecycleCommandTests(ModeCase):
                 self.assertEqual(outcome.recorder.env_of(DOWN)["SANDBOX_PASSWORD"], "unused-for-teardown")
                 self.assertNotIn("SAFEBROWSE_VPN_DIR", outcome.recorder.env_of(DOWN))  # no secret is needed to parse the file
                 self.assertEqual(self.stored_now(), [])
-                self.assertEqual(self.config.read_text(), export())
+                self.assertEqual(self.config.read_text(encoding="utf-8"), export())
                 self.assertIn("generated VPN configuration removed", outcome.stdout)
 
     def test_stop_needs_no_credentials_metadata_or_vpn_configuration(self):
@@ -1304,20 +1469,27 @@ class UnsafeStorageLaunchTests(ModeCase):
 
     def layouts(self):
         runtime, storage = self.root / ".runtime", self.root / ".runtime/vpn"
+        def open_to_others():
+            runtime.mkdir(mode=0o755)
+            storage.mkdir(mode=0o755)
+            if WINDOWS:
+                fixture_paths.icacls(storage, "/grant", "*S-1-5-32-545:(OI)(CI)(RX)")
+            else:
+                storage.chmod(0o755)
         return {
-            "runtime is a link": lambda: runtime.symlink_to(self.elsewhere / ".runtime"),
-            "vpn is a link to real storage": lambda: (runtime.mkdir(mode=0o755), storage.symlink_to(self.elsewhere / ".runtime/vpn")),
-            "vpn is a dangling link": lambda: (runtime.mkdir(mode=0o755), storage.symlink_to(self.root / "nowhere")),
-            "vpn is a file": lambda: (runtime.mkdir(mode=0o755), storage.write_text("x")),
-            "vpn is open to others": lambda: (runtime.mkdir(mode=0o755), storage.mkdir(mode=0o755), storage.chmod(0o755)),
+            "runtime is a link": lambda: link_directory(runtime, self.elsewhere / ".runtime"),
+            "vpn is a link to real storage": lambda: (runtime.mkdir(mode=0o755), link_directory(storage, self.elsewhere / ".runtime/vpn")),
+            "vpn is a dangling link": lambda: (runtime.mkdir(mode=0o755), link_directory(storage, self.root / "nowhere")),
+            "vpn is a file": lambda: (runtime.mkdir(mode=0o755), storage.write_text("x", encoding="utf-8", newline="\n")),
+            "vpn is open to others": open_to_others,
             "session is a link": lambda: (runtime.mkdir(mode=0o755), storage.mkdir(mode=0o700),
-                                          (storage / SESSION_ID).symlink_to(self.elsewhere / ".runtime/vpn" / SESSION_ID)),
+                                          link_directory(storage / SESSION_ID, self.elsewhere / ".runtime/vpn" / SESSION_ID)),
         }
 
     def reset(self):
         runtime = self.root / ".runtime"
-        if runtime.is_symlink():
-            runtime.unlink()
+        if is_link(runtime):
+            remove_link(runtime)
         __import__("shutil").rmtree(runtime, True)
 
     def test_run_fresh_and_resume_refuse_before_credentials_staging_or_docker(self):
@@ -1347,7 +1519,7 @@ class UnsafeStorageLaunchTests(ModeCase):
     def test_linked_storage_no_longer_reads_as_a_first_direct_session(self):
         """The reported case: storage with a VPN session in it, reached through a link, started a direct session."""
         (self.root / ".runtime").mkdir(mode=0o755)
-        (self.root / ".runtime/vpn").symlink_to(self.elsewhere / ".runtime/vpn")
+        link_directory(self.root / ".runtime/vpn", self.elsewhere / ".runtime/vpn")
         outcome = self.launch()
         self.assertEqual(outcome.code, 1)
         self.assertIn(".runtime/vpn is a symbolic link", outcome.stderr)
@@ -1376,7 +1548,7 @@ class UnsafeStorageLaunchTests(ModeCase):
 
     def test_stop_reports_files_it_did_not_create_and_only_then_claims_success(self):
         directory = self.store()
-        (directory / "notes.txt").write_text("mine")
+        (directory / "notes.txt").write_text("mine", encoding="utf-8", newline="\n")
         outcome = self.invoke("stop", existing=True, mode="vpn")
         self.assertEqual((outcome.code, self.others(outcome)), (1, [DOWN]))
         self.assertIn("1 entry that SafeBrowse did not create", outcome.stdout)
@@ -1399,7 +1571,7 @@ class UnsafeStorageLaunchTests(ModeCase):
             if call[:3] == COMPOSE + ["down"]:
                 storage = self.root / ".runtime/vpn"
                 storage.rename(self.root / ".runtime/vpn-real")
-                storage.symlink_to(self.elsewhere / ".runtime/vpn")
+                link_directory(storage, self.elsewhere / ".runtime/vpn")
             return answer(recorder, call)
         for arguments in (("--fresh", "--direct"), ("--fresh", "--vpn", "mullvad", "--vpn-config", str(self.config))):
             with self.subTest(arguments=arguments), patch.object(base.Recorder, "answer", swap_on_teardown):
@@ -1410,10 +1582,101 @@ class UnsafeStorageLaunchTests(ModeCase):
                 self.assertEqual(snapshot(self.elsewhere), self.outside)
                 # A key file staged for the replacement cannot be removed through unsafe storage: it is reported.
                 self.assertEqual("could not be removed and is still in .runtime/vpn/" in outcome.stderr, "--vpn" in arguments)
-                (self.root / ".runtime/vpn").unlink()
+                remove_link(self.root / ".runtime/vpn")
                 __import__("shutil").rmtree(self.root / ".runtime/vpn-real")
                 (self.root / ".runtime/vpn").mkdir(mode=0o700)
                 self.store()
+
+
+def deny_subdirectories(test, directory):
+    """Deny the current user FILE_ADD_SUBDIRECTORY until test cleanup."""
+    fixture_paths.deny_fixture_access(test, directory, 0x4)
+
+
+DENIED = r"could not be created: Windows denied access \(error 5\)\. .*does not change permissions"
+
+
+@unittest.skipUnless(WINDOWS, "Windows DACLs; POSIX creation failures are covered by the mode-bit tests")
+class DeniedStorageCreationTests(unittest.TestCase):
+    """A storage directory that Windows refuses to create is a StorageError, never "no storage" and never None."""
+
+    def setUp(self):
+        self.base = Path(fixture_paths.mkdtemp("safebrowse-vpn-denied-")).resolve()
+        self.addCleanup(fixture_paths.remove_tree, self.base)   # runs after every deny entry has been removed
+        self.tunnel = vpn.parse(export())
+
+    def checkout(self, name, level):
+        """A checkout whose `level` refuses new subdirectories; at .runtime/vpn it holds a stored session."""
+        root = self.base / name
+        root.mkdir()
+        (root / "sentinel.txt").write_bytes(b"sentinel\n")
+        if level == ".runtime/vpn":
+            vpn.stage(root, OTHER_SESSION, self.tunnel)
+            vpn.write_rules(root, OTHER_SESSION, SUBNET, self.tunnel)
+        elif level == ".runtime":
+            (root / ".runtime").mkdir()
+            (root / ".runtime/network.json").write_bytes(b'{"subnet": "172.31.9.0/24"}\n')
+        deny_subdirectories(self, root / level if level else root)
+        return root
+
+    def test_stage_raises_storage_error_and_leaves_everything_as_it_was(self):
+        for level, label in (("", r"\.runtime"), (".runtime", r"\.runtime/vpn"),
+                             (".runtime/vpn", r"\.runtime/vpn/" + SESSION_ID)):
+            with self.subTest(denied=level or "checkout"):
+                root = self.checkout(f"checkout {len(level)}", level)
+                stored = [OTHER_SESSION] if level == ".runtime/vpn" else []
+                self.assertEqual(vpn.sessions(root), stored)        # discovery without creation: absent, not an error
+                before = snapshot(root)
+                with self.assertRaises(vpn.StorageError) as caught:
+                    vpn.stage(root, SESSION_ID, self.tunnel)
+                message = str(caught.exception)
+                self.assertRegex(message, "^" + label + " " + DENIED)
+                for secret in (PRIVATE, PUBLIC):
+                    self.assertNotIn(secret, message)
+                self.assertEqual(snapshot(root), before)            # nothing created, changed or deleted
+                self.assertEqual(vpn.sessions(root), stored)
+                if stored:
+                    self.assertEqual(vpn.load(root, OTHER_SESSION, vpn.fingerprint(self.tunnel)),
+                                     self.tunnel._replace(notices=()))
+
+
+@unittest.skipUnless(WINDOWS, "Windows DACLs")
+class DeniedStorageLaunchTests(ModeCase):
+    """A fresh VPN replacement whose storage cannot be created stops before teardown, with the old session intact."""
+
+    def assertRefusedBeforeTeardown(self, outcome, before, label):
+        self.assertEqual(outcome.code, 1, outcome.stderr)
+        self.assertRegex(outcome.stderr, re.escape(label) + "[0-9a-f/]* " + DENIED)
+        self.assertIn("Existing session was not discarded", outcome.stderr)
+        for text in ("Traceback", "AttributeError", "NoneType"):
+            self.assertNotIn(text, outcome.stdout + outcome.stderr)
+        self.assertSessionUntouched(outcome)                        # no build, down, up, restart or recreation
+        self.assertEqual(outcome.recorder.compose("up") + outcome.recorder.compose("down"), [])
+        self.assertNotIn("direct:", outcome.stdout)                 # never a fallback to direct mode
+        self.assertEqual(snapshot(self.root), before)               # .env, runtime state and stored session unchanged
+        self.assertNoKey(outcome)
+
+    def test_vpn_storage_that_cannot_be_created_under_a_direct_session(self):
+        # The reported failure: creating .runtime/vpn was refused, child() returned None, stage() hit AttributeError.
+        self.runtime_state()
+        deny_subdirectories(self, self.root / ".runtime")
+        before = snapshot(self.root)
+        outcome = self.launch("--fresh", "--vpn", "mullvad", "--vpn-config", str(self.config), existing=True,
+                              mode="direct")
+        self.assertRefusedBeforeTeardown(outcome, before, ".runtime/vpn")
+        self.assertFalse((self.root / ".runtime/vpn").exists())
+
+    def test_replacement_session_directory_that_cannot_be_created_under_a_vpn_session(self):
+        self.store()
+        self.runtime_state()
+        deny_subdirectories(self, self.root / ".runtime/vpn")
+        before = snapshot(self.root)
+        for arguments in (("--fresh",), ("--fresh", "--vpn", "mullvad", "--vpn-config", str(self.config))):
+            with self.subTest(arguments=arguments):
+                outcome = self.launch(*arguments, existing=True, mode="vpn")
+                self.assertRefusedBeforeTeardown(outcome, before, ".runtime/vpn/")
+                self.assertEqual(self.stored_now(), [SESSION_ID])
+                self.assertEqual(vpn.load(self.root, SESSION_ID, FINGERPRINT), vpn.parse(export())._replace(notices=()))
 
 
 ALL_ROLES = {"browser": True, "gateway": True, "ui": True, "vpn": True}
@@ -1444,7 +1707,7 @@ class TeardownConfirmationTests(ModeCase):
                 for phrase in ("do not belong to this checkout's Compose project", "does not remove another project's containers",
                                "No new session was started", "was left in place", "run ./stop.sh there",
                                "'docker rm --force' and the names above"):
-                    self.assertIn(phrase, outcome.stderr)
+                    self.assertIn(said(phrase), outcome.stderr)
                 self.assertEqual(snapshot(self.root / ".runtime"), before)        # byte for byte, and nothing staged is left
                 self.assertEqual(self.stored_now(), [SESSION_ID])
                 self.assertEqual(outcome.recorder.compose("up"), [])
@@ -1503,9 +1766,9 @@ class TeardownConfirmationTests(ModeCase):
         self.assertEqual(outcome.code, 1)
         (session,) = self.stored_now()
         directory = self.root / ".runtime/vpn" / session
-        self.assertEqual(directory.joinpath("wg0.conf").read_text(), vpn.render(vpn.parse(export())))
+        self.assertEqual(directory.joinpath("wg0.conf").read_text(encoding="utf-8"), vpn.render(vpn.parse(export())))
         self.assertIn(f"was kept in .runtime/vpn/{session}/ because containers that were created may be using it", outcome.stderr)
-        self.assertIn("./stop.sh removes those containers and then that directory", outcome.stderr)
+        self.assertIn(said("./stop.sh removes those containers and then that directory"), outcome.stderr)
         self.assertNoKey(outcome)
         # The cleanup command it names does what it says.
         self.assertEqual(self.invoke("stop", containers={"vpn": False}, mode="vpn").code, 0)
@@ -1542,7 +1805,7 @@ class TeardownConfirmationTests(ModeCase):
         self.assertEqual(outcome.code, 130)
         (session,) = self.stored_now()
         self.assertIn(f"was kept in .runtime/vpn/{session}/", outcome.stdout)
-        self.assertIn("./stop.sh", outcome.stdout)
+        self.assertIn(said("./stop.sh"), outcome.stdout)
         self.assertNoKey(outcome)
         # Interrupted before anything was torn down or created: nothing staged is left behind at all.
         def interrupt_on_build(recorder, call):
@@ -1629,14 +1892,14 @@ class RetainedConfigurationNoticeTests(ModeCase):
         text = getattr(outcome, stream)
         self.assertIn(f".runtime/vpn/{session}/ holds its generated VPN configuration, which contains the WireGuard "
                       "private key, and those containers may still need it", text)
-        self.assertIn("./stop.sh removes the containers and then attempts to remove that directory", text)
+        self.assertIn(said("./stop.sh removes the containers and then attempts to remove that directory"), text)
         self.assertIn("were left as they are", text)
-        for phrase in (".runtime/vpn/", "WireGuard private key", "./stop.sh removes"):
+        for phrase in (".runtime/vpn/", "WireGuard private key", said("./stop.sh removes")):
             self.assertEqual(self.output(outcome).count(phrase), 1, phrase)       # exactly once, on either stream
         self.assertNoKey(outcome)
 
     def assertNoNotice(self, outcome):
-        for phrase in (".runtime/vpn", "private key", "was kept", "were left as they are", "./stop.sh removes"):
+        for phrase in (".runtime/vpn", "private key", "was kept", "were left as they are", said("./stop.sh removes")):
             self.assertNotIn(phrase, self.output(outcome))
 
     def test_desktop_that_refuses_the_credentials_after_a_successful_start(self):
@@ -1737,7 +2000,7 @@ class RetainedConfigurationNoticeTests(ModeCase):
         self.assertEqual(outcome.code, 1)
         (session,) = self.stored_now()
         self.assertIn(f"was kept in .runtime/vpn/{session}/ because containers that were created may be using it. "
-                      "./stop.sh removes those containers and then that directory.", outcome.stderr)
+                      + said("./stop.sh removes those containers and then that directory."), outcome.stderr)
         for phrase in (".runtime/vpn/", "WireGuard private key"):
             self.assertEqual(self.output(outcome).count(phrase), 1, phrase)
         self.assertNotIn("were left as they are", self.output(outcome))
@@ -1816,6 +2079,29 @@ class UnreadableNetworkStateTests(ModeCase):
         runtime.chmod(0o755)
         self.assertEqual(self.stored_now(), [SESSION_ID])                         # and nothing was deleted blind
 
+    @unittest.skipUnless(WINDOWS, "Windows DACLs")
+    def test_runtime_directory_that_cannot_be_listed_still_tears_down_and_reports_the_secrets_on_windows(self):
+        """The Windows counterpart: this fixture's .runtime denies its owner listing and traversal."""
+        self.runtime_state()
+        self.store()
+        (self.root / ".env").unlink()
+        runtime, user = self.root / ".runtime", ws.current_user_sid()
+        fixture_paths.icacls(runtime, "/deny", f"*{user}:(RD,X)")
+        self.addCleanup(fixture_paths.icacls, runtime, "/remove:d", f"*{user}")
+        denied = ws.security_descriptor_sddl(runtime)
+        outcome = self.invoke("stop", existing=True, mode="vpn")
+        self.assertEqual(self.others(outcome)[-1:], [DOWN])                       # containers are still removed
+        self.assertEqual(self.files(outcome, "down"), {VPN})
+        self.assertEqual(outcome.code, 1)                                         # but the secrets could not be reached
+        self.assertIn("generated VPN configuration could not be cleaned up", outcome.stderr)
+        self.assertIn(".runtime could not be opened as a directory", outcome.stderr)
+        self.assertNotIn("destroyed", outcome.stdout)
+        self.assertNotIn("Traceback", outcome.stdout + outcome.stderr)
+        self.assertEqual(ws.security_descriptor_sddl(runtime), denied)            # not repaired
+        self.assertFalse((self.root / ".env").exists())
+        fixture_paths.icacls(runtime, "/remove:d", f"*{user}")
+        self.assertEqual(self.stored_now(), [SESSION_ID])                         # and nothing was deleted blind
+
 
 class FingerprintTests(ModeCase):
     """A stored configuration is reused only while it is still the file its session's containers were labelled with."""
@@ -1863,7 +2149,7 @@ class FingerprintTests(ModeCase):
                     self.assertEqual(outcome.desktop.requests, [])
                     self.assertFalse(any(call[0] in ("open_url.py", "verify.py", "network.py") for call in outcome.calls))
                     self.assertEqual(self.fingerprints(outcome), set())     # no new expected value came from the changed file
-                    self.assertEqual((directory / "wg0.conf").read_text(), vpn.render(changed))
+                    self.assertEqual((directory / "wg0.conf").read_text(encoding="utf-8"), vpn.render(changed))
                     self.assertNoKey(outcome)
                     for secret in (changed.private_key, changed.public_key, changed.preshared_key or "absent"):
                         self.assertNotIn(secret, outcome.stdout + outcome.stderr)
@@ -1898,8 +2184,8 @@ class FingerprintTests(ModeCase):
 
     def test_explicit_replacement_creates_a_new_binding(self):
         other = self.root / "other.conf"
-        other.write_text(export(endpoint="185.213.154.70:51820"))
-        expected = vpn.fingerprint(vpn.parse(other.read_text()))
+        other.write_text(export(endpoint="185.213.154.70:51820"), encoding="utf-8", newline="\n")
+        expected = vpn.fingerprint(vpn.parse(other.read_text(encoding="utf-8")))
         for stored in (vpn.render(self.changes["endpoint"]), "garbage", None):
             with self.subTest(stored=str(stored)[:12]):
                 self.store(text=stored) if stored is not None else None
@@ -1927,8 +2213,8 @@ class FingerprintTests(ModeCase):
                     outcome = self.launch(*arguments, existing=True, mode="vpn", fingerprint=fingerprint)
                     self.assertEqual(outcome.code, 1)
                     self.assertIn("do not agree on one valid configuration fingerprint", outcome.stderr)
-                    self.assertIn("./run.sh --fresh --vpn mullvad --vpn-config PATH", outcome.stderr)
-                    self.assertIn("./stop.sh still removes", outcome.stderr)
+                    self.assertIn(said("./run.sh --fresh --vpn mullvad --vpn-config PATH"), outcome.stderr)
+                    self.assertIn(said("./stop.sh still removes"), outcome.stderr)
                     self.assertSessionUntouched(outcome)
                     self.assertEqual(self.fingerprints(outcome), set())
             self.assertEqual(self.invoke("stop", existing=True, mode="vpn", fingerprint=fingerprint).code, 0)
@@ -1944,7 +2230,7 @@ class FingerprintTests(ModeCase):
                 for phrase in ("earlier SafeBrowse", "cannot be checked", "Nothing was changed",
                                "./run.sh --fresh --vpn mullvad --vpn-config PATH", "./run.sh --fresh --direct",
                                "./stop.sh still removes the session"):
-                    self.assertIn(phrase, outcome.stderr)
+                    self.assertIn(said(phrase), outcome.stderr)
                 self.assertSessionUntouched(outcome)
                 self.assertEqual(self.fingerprints(outcome), set())      # nothing was adopted from the file on disk
         # The three ways out all work.
@@ -2036,7 +2322,6 @@ class Topology:
     """A healthy VPN session as Docker and the namespace probe would describe it."""
 
     def __init__(self):
-        store = f"/home/user/safebrowse/.runtime/vpn/{SESSION_ID}/"
         self.tunnel = {
             "Id": "v" * 64, "State": {"Running": True}, "Config": {"Labels": dict(LABELS)},
             "HostConfig": {"CapDrop": ["ALL"], "CapAdd": ["CAP_NET_ADMIN", "DAC_OVERRIDE"], "Privileged": False,
@@ -2046,9 +2331,9 @@ class Topology:
             "NetworkSettings": {"Ports": {"8000/tcp": None, "8388/udp": None},
                                 "Networks": {verify.DEFAULT.network: {"Aliases": ["safebrowse-vpn", "vpn", "gateway"]},
                                              verify.DEFAULT.egress: {"Aliases": ["safebrowse-vpn", "vpn"], "DNSNames": ["vpn"]}}},
-            "Mounts": [{"Type": "bind", "Source": store + "wg0.conf", "Destination": "/run/secrets/wg0.conf", "RW": False},
-                       {"Type": "bind", "Source": store + "post-rules.txt", "Destination": "/iptables/post-rules.txt", "RW": False},
-                       {"Type": "bind", "Source": "/home/user/safebrowse/security/gluetun-auth.toml",
+            "Mounts": [{"Type": "bind", "Source": host_source(".runtime", "vpn", SESSION_ID, "wg0.conf"), "Destination": "/run/secrets/wg0.conf", "RW": False},
+                       {"Type": "bind", "Source": host_source(".runtime", "vpn", SESSION_ID, "post-rules.txt"), "Destination": "/iptables/post-rules.txt", "RW": False},
+                       {"Type": "bind", "Source": host_source("security", "gluetun-auth.toml"),
                         "Destination": "/gluetun/auth/config.toml", "RW": False}]}
         self.gateway = {"Id": "g" * 64, "State": {"Running": True}, "Config": {"Labels": dict(LABELS)},
                         "HostConfig": {"NetworkMode": "container:" + "v" * 64, "PortBindings": {}},
@@ -2134,7 +2419,7 @@ class VpnVerificationTests(unittest.TestCase):
             t.inside["namespace"] = ["net:[4026535336]"]
         output = self.assertRejected(restarted, "share one live network namespace")
         self.assertIn("stale namespace", output)
-        self.assertIn("run ./run.sh --fresh", output)
+        self.assertIn(said("run ./run.sh --fresh"), output)
 
         def recreated(t):
             t.gateway["HostConfig"]["NetworkMode"] = "container:" + "0" * 64
@@ -2190,11 +2475,23 @@ class VpnVerificationTests(unittest.TestCase):
                        lambda t: mounts(t).pop(), lambda t: mounts(t)[0].update(RW=True),
                        lambda t: mounts(t)[0].update(Type="volume"),
                        lambda t: mounts(t)[0].update(Source="/home/user/Downloads/mullvad.conf"),
-                       lambda t: mounts(t)[0].update(Source="/home/user/safebrowse/.runtime/vpn/" + "f" * 16 + "/wg0.conf"),
+                       lambda t: mounts(t)[0].update(Source=host_source(".runtime", "vpn", "f" * 16, "wg0.conf")),
                        lambda t: mounts(t)[1].update(Source="/tmp/post-rules.txt"),
                        lambda t: mounts(t)[2].update(Source="/tmp/other.toml"),
                        lambda t: mounts(t)[0].update(Destination="/gluetun/wireguard/wg0.conf")):
             self.assertRejected(change, "mounts only its three read-only files")
+        if WINDOWS:
+            # The same session's file name under another checkout, a path with "..", or a Linux-side or UNC spelling.
+            other = str(Path(verify.DEFAULT.root).parent / "another-checkout")
+            for change in (lambda t: mounts(t)[0].update(Source=host_source(".runtime", "vpn", SESSION_ID, "wg0.conf", root=other)),
+                           lambda t: mounts(t)[2].update(Source=host_source("security", "gluetun-auth.toml", root=other)),
+                           lambda t: mounts(t)[1].update(Source=host_source(".runtime", "vpn", "..", "vpn", SESSION_ID,
+                                                                            "post-rules.txt")),
+                           lambda t: mounts(t)[1].update(Source="/run/desktop/mnt/host/c/" + host_source(
+                               ".runtime", "vpn", SESSION_ID, "post-rules.txt")[3:].replace("\\", "/")),
+                           lambda t: mounts(t)[0].update(Source="\\\\server\\share\\" + host_source(
+                               ".runtime", "vpn", SESSION_ID, "wg0.conf")[3:])):
+                self.assertRejected(change, "mounts only its three read-only files")
 
     def test_interfaces_are_identified_by_subnet_not_by_position(self):
         def default_names(t):
@@ -2294,7 +2591,7 @@ class VpnVerificationTests(unittest.TestCase):
         for forbidden in ("wg ", "wg0.conf", "/run/secrets", " dump", "showconf", "PrivateKey", "docker inspect", " env", "printenv", "cat "):
             self.assertNotIn(forbidden, text)
         self.assertIn("iptables -S", verify.VPN_PROBE)
-        source = (ROOT / "scripts/verify.py").read_text()
+        source = (ROOT / "scripts/verify.py").read_text(encoding="utf-8")
         self.assertNotIn("vpn.load", source)
         self.assertNotIn("read_source", source)
 
@@ -2335,7 +2632,7 @@ class ModeVerificationTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertNotIn("PASS", output)
         self.assertIn("do not declare one consistent session and mode", output)
-        self.assertIn("./run.sh --fresh --direct", output)
+        self.assertIn(said("./run.sh --fresh --direct"), output)
         for containers in ([self.container("direct"), self.container("vpn"), self.container("direct")],
                            [self.container("vpn"), self.container("vpn", "f" * 16), self.container("vpn")]):
             code, output = self.main(containers, tunnel=self.container("vpn"))
@@ -2406,7 +2703,7 @@ class ModeVerificationTests(unittest.TestCase):
         self.assertEqual(check(*[FINGERPRINT] * 4)[0], {"PASS": 1, "FAIL": 0, "INCONCLUSIVE": 0})
         counts, output = check(None, None, "", None)
         self.assertEqual(counts, {"PASS": 0, "FAIL": 0, "INCONCLUSIVE": 1})
-        self.assertIn("./run.sh --fresh --vpn mullvad --vpn-config PATH", output)
+        self.assertIn(said("./run.sh --fresh --vpn mullvad --vpn-config PATH"), output)
         for values in ([FINGERPRINT] * 3 + ["0" * 64], [FINGERPRINT] * 3 + [None], ["nonsense"] * 4, [FINGERPRINT.upper()] * 4):
             self.assertEqual(check(*values)[0], {"PASS": 0, "FAIL": 1, "INCONCLUSIVE": 0})
         self.assertNotIn(FINGERPRINT, check(*[FINGERPRINT] * 4)[1])
@@ -2600,7 +2897,7 @@ class ResolverVerdictTests(unittest.TestCase):
             with self.subTest(dns=dns):
                 states, output = self.verdict(self.ENFORCED, dns=dns)
                 self.assertEqual(states, ["FAIL", "INCONCLUSIVE"], output)
-                self.assertIn("./run.sh --fresh", output)
+                self.assertIn(said("./run.sh --fresh"), output)
         for change in ({"upstream": ["host(192.168.65.7)"]}, {"upstream": ["127.0.0.1", "9.9.9.9"]}, {"upstream": []},
                        {"upstream": ["172.19.0.2"]}, {"upstream": ["host(127.0.0.1)"]}, {"servers": ["8.8.8.8"]},
                        {"servers": ["127.0.0.11", "8.8.8.8"]}, {"servers": []}, {"servers": ["127.0.0.1"]}):
@@ -2634,6 +2931,1016 @@ class ResolverVerdictTests(unittest.TestCase):
                 self.assertNotIn(text, output)
         self.assertNotIn("except Exception", verify.RESOLVER_PROBE)
         self.assertNotIn("str(e", verify.RESOLVER_PROBE)
+
+
+class GluetunNamespace:
+    """The VPN namespace as integration_vpn.route_loss() sees it, with Gluetun's health restart at chosen moments.
+
+    As observed on Windows (2026-11-14): a restart deletes the tunnel interface, and with it the tunnel table's route;
+    `rebuild` observations later Gluetun has a new interface (a new index) with its own default route back in the
+    table. `restart_at` and `meddle_at` name moments any implementation of the scenario passes through: "deleted"
+    (the fixture's `ip route del` has just completed) and "restoring" (its `ip route add` arrives). Meddling puts the
+    route back without a restart. `leak` lets new connections through without the route (a broken kill switch).
+
+    Streaming connections through the tunnel are kept by name. "main" is the one the suite's main() started, and saw
+    progressing, before it called route_loss() up to 8e07cce7; that route_loss() reads it with `stream_lines()`. A
+    started stream delivers nothing at its first look and two chunks at each later one, while the tunnel routes. A
+    restart ends every stream, and the chunks a stream delivered stay in its output. With `stale_retry_stream`, a
+    stream started after a restart never delivers, and its output shows only what a stream the restart ended had left.
+    `deletions` records, at each `ip route del`, the stream last seen delivering new chunks since the previous one, and
+    which of a namespace snapshot and a DROP-counter reading were taken after that."""
+    GLUETUN_ROUTE = {"dst": "default", "dev": "tun0", "flags": []}
+    RULES = [{"priority": 0, "src": "all", "table": "local"},
+             {"priority": 101, "src": "all", "not": None, "fwmark": "0xca6c", "table": "51820"},
+             {"priority": 32766, "src": "all", "table": "main"}]
+    FIREWALL = "-P OUTPUT DROP\n-A OUTPUT -j SAFEBROWSE_OUTPUT\n"
+
+    def __init__(self, restart_at=(), rebuild=2, rebuilt_route=None, meddle_at=None, leak=False, stale_retry_stream=False,
+                 traffic=None, directory=None, **docker):
+        # The capture is the suite's own (tests/vpn_capture.py) over a scripted Docker; `traffic` maps a window's
+        # sequence number to its packets, and `events` orders the scenario's own steps among the Docker commands.
+        self.docker, self.directory, self.capture, self.window = capture_fixtures.Docker(traffic, **docker), directory, None, None
+        self.events = self.docker.calls
+        self.restart_at, self.rebuild, self.rebuilt_route = list(restart_at), rebuild, rebuilt_route
+        self.meddle_at, self.leak, self.stale_retry_stream = meddle_at, leak, stale_retry_stream
+        self.ifindex, self.up, self.table, self.pending = 4, True, [dict(self.GLUETUN_ROUTE)], None
+        self.restarts, self.arrived, self.drops, self.reports = 0, [], 0, []
+        self.streams = {"main": {"chunks": 7, "seen": 7, "looks": 2, "live": True, "restarts": 0}}
+        self.progressed, self.deletions, self.stopped, self.since_progress = "main", [], [], set()
+
+    def start_stream(self, label):
+        name = f"{label}-{len(self.streams)}"
+        stale = self.stale_retry_stream and self.restarts > 0
+        left = max((s["chunks"] for s in self.streams.values() if not s["live"]), default=0) if stale else 0
+        self.streams[name] = {"chunks": left, "seen": None, "looks": 0, "live": not stale, "restarts": self.restarts}
+        self.events.append(("scenario", "stream", name))
+        return name
+
+    def stream_lines(self, name="main"):
+        stream = self.streams[name]
+        if stream["live"] and self.up and self.table:
+            stream["looks"] += 1
+            stream["chunks"] += 2 if stream["looks"] > 1 else 0
+        if stream["seen"] is not None and stream["chunks"] > stream["seen"]:
+            self.progressed, self.since_progress = name, set()
+        stream["seen"] = stream["chunks"]
+        return stream["chunks"]
+
+    def dropped(self):
+        self.since_progress.add("DROP counter")
+        return self.drops
+
+    def stop_stream(self, name):
+        self.stopped.append(name)
+        was = "was running and was stopped" if self.streams[name]["live"] else "had already ended"
+        self.streams[name]["live"] = False
+        return was
+
+    def moment(self, what):
+        if self.restart_at and self.restart_at[0] == what:
+            self.restart_at.pop(0)
+            self.restarts += 1
+            self.up, self.table, self.pending = False, [], self.rebuild
+            for stream in self.streams.values():
+                stream["live"] = False
+            self.advance(0)
+        if what == self.meddle_at:
+            self.table = [dict(self.GLUETUN_ROUTE)]
+
+    def advance(self, steps=1):
+        if self.pending is not None:
+            self.pending -= steps
+            if self.pending <= 0:
+                self.ifindex += 1
+                self.up, self.table, self.pending = True, [dict(self.rebuilt_route or self.GLUETUN_ROUTE)], None
+
+    def state(self):
+        self.advance()
+        self.since_progress.add("snapshot")
+        return {"namespace": "net:[4026532538]", "clock": 0.0, "table": [dict(route) for route in self.table],
+                "tunnel": {"ifindex": self.ifindex, "operstate": "UNKNOWN", "up": True, "kind": "wireguard"} if self.up else None,
+                "rules": list(self.RULES)}
+
+    def in_namespace(self, *arguments, check=True):
+        if arguments[0] == "python3":
+            return subprocess.CompletedProcess(arguments, 0, json.dumps(self.state()), "")
+        verb, code, error = arguments[2], 0, ""
+        if verb == "add":
+            self.moment("restoring")
+        if not self.up:
+            code, error = 1, 'Cannot find device "tun0"'
+        elif verb == "del" and not self.table:
+            code, error = 2, "RTNETLINK answers: No such process"
+        elif verb == "add" and self.table:
+            code, error = 2, "RTNETLINK answers: File exists"
+        else:
+            self.table = [] if verb == "del" else [{"dst": "default", "dev": "tun0", "scope": "link", "flags": []}]
+        self.events.append(("scenario", "route", verb, code))
+        if verb == "del" and not code:
+            stream = self.streams.get(self.progressed)
+            self.deletions.append({"stream": self.progressed, "live": bool(stream and stream["live"]),
+                                   "started_after_restarts": stream and stream["restarts"], "restarts": self.restarts,
+                                   "after_progress": sorted(self.since_progress)})
+            self.progressed = None
+            self.moment("deleted")
+        if check and code:
+            raise RuntimeError(f"docker operation failed (exit {code})")
+        return subprocess.CompletedProcess(arguments, code, "", error)
+
+    def proxied(self, url, seconds=6):
+        self.advance()
+        if (self.up and self.table) or self.leak:
+            self.arrived.append(urlsplit(url).path)
+            return "200"
+        self.drops += 1
+        return "curl-exit-28"
+
+    def kernel_route(self, destination):
+        return (f"{destination} dev tun0 table 51820 src 10.64.0.2" if self.up and self.table
+                else f"{destination} via 198.18.0.1 dev egr0 src 198.18.0.3")
+
+    def fixture(self):
+        namespace = self
+
+        class Trace:
+            def __init__(self, label):
+                self.restarts = namespace.restarts
+
+            def mark(self, what, **details):
+                pass
+
+            def state(self, label):
+                return namespace.state()
+
+            def report(self, reason, full=True):
+                namespace.reports.append(reason)
+
+            def gluetun_restarted(self):
+                return namespace.restarts > self.restarts
+        # As in the suite's main(): the first attempt's window is recording before route_loss() is called.
+        self.capture = vpn_capture.Capture(
+            self.docker, "fixture", "fixture-vpn", "fixture-peer:test", "egr0", capture_fixtures.PEER,
+            lambda: capture_fixtures.VPN, directory=self.directory, sleep=lambda seconds: None)
+        self.window = self.capture.open("route loss")
+        return types.SimpleNamespace(
+            in_namespace=self.in_namespace, route_state=self.state, kernel_route=self.kernel_route, proxied=self.proxied,
+            peer_paths=lambda: list(self.arrived), dropped=self.dropped, rules=lambda: self.FIREWALL,
+            capture=self.capture, start_stream=self.start_stream, stream_lines=self.stream_lines,
+            stop_stream=self.stop_stream, own_rules=lambda text=None: ["-P OUTPUT DROP"],
+            identities=lambda: {"vpn": "a1"}, original={"vpn": "a1"}, baseline_rules=self.FIREWALL, vpn="fixture-vpn",
+            env={}, secrets=["fixture-secret"], trace=Trace)
+
+
+class RouteLossFixtureTests(unittest.TestCase):
+    """tests/integration_vpn.route_loss(): the route-loss fault, and Gluetun's health restart running concurrently.
+
+    On Windows (2026-11-13) restoring the route failed with `ip` exit 1 ("Cannot find device"); on 2026-11-14
+    Gluetun's health restart, 2 s into the fault, put the route back before "new connections fail" was measured
+    (its once-a-minute check fails at once against the deleted route). Neither is evidence about the kill switch;
+    a broken kill switch, or any change Gluetun's restart does not explain, must still fail. That restart also ends
+    the streaming connection (the macOS review of 8e07cce7), so every attempt first needs a new stream that is seen
+    delivering chunks."""
+
+    def run_scenario(self, namespace):
+        import integration_vpn
+
+        def wait_for(description, check, seconds=180):
+            for _ in range(10):
+                if check():
+                    print(f"PASS  {description}", flush=True)
+                    return
+            raise RuntimeError(f"timed out: {description}")
+        output = io.StringIO()
+        with patch.object(integration_vpn, "wait_for", wait_for), patch.object(integration_vpn.time, "sleep", lambda _: None), \
+                contextlib.redirect_stdout(output):
+            try:
+                fixture = namespace.fixture()
+                self.returned = integration_vpn.route_loss(fixture, namespace.window, then="interface removal and reconnect")
+            finally:
+                self.output = output.getvalue()
+
+    def passed(self, message):
+        return [line for line in self.output.splitlines() if line.startswith("PASS  ") and message in line]
+
+    FAULT = ("the kernel now selects the ordinary egress route", "new connections fail",
+             "the new requests never arrive anywhere", "the firewall's DROP rule counted",
+             "the firewall rules are unchanged")
+    TUNNEL_ONLY = ": all 2 recorded packets on the egress interface were WireGuard to or from the peer"   # a window, accepted
+
+    def test_an_uninterrupted_route_loss_asserts_every_fault_check_then_restores_the_route(self):
+        namespace = GluetunNamespace()
+        self.run_scenario(namespace)
+        for message in self.FAULT:
+            self.assertEqual(len(self.passed("route loss: " + message)), 1, message)
+        self.assertEqual(len(self.passed("route loss" + self.TUNNEL_ONLY)), 1)
+        self.assertEqual(len(self.passed("route restoration" + self.TUNNEL_ONLY)), 1)
+        self.assertTrue(self.passed("route restored: new connections work again"))
+        self.assertEqual(namespace.table, [{"dst": "default", "dev": "tun0", "scope": "link", "flags": []}])
+        self.assertNotIn("interrupted", self.output)
+
+    def test_restoring_while_gluetuns_restart_rebuilds_the_tunnel_waits_for_its_exact_route(self):
+        # The 2026-11-13 Windows failure: the fixture's `ip route add` met a missing interface (exit 1).
+        namespace = GluetunNamespace(restart_at=["restoring"], rebuild=2)
+        self.run_scenario(namespace)
+        self.assertIn('ip exited 1: Cannot find device "tun0"', self.output)
+        self.assertTrue(self.passed("route restored by Gluetun's rebuild"))
+        self.assertTrue(self.passed("route restored: new connections work again"))
+        self.assertTrue(self.passed("route restored: the session's containers are the same ones"))
+        self.assertEqual((namespace.ifindex, namespace.table), (5, [GluetunNamespace.GLUETUN_ROUTE]))
+
+    def test_restoring_after_gluetun_rebuilt_the_tunnel_accepts_its_route_once_verified(self):
+        namespace = GluetunNamespace(restart_at=["restoring"], rebuild=0)
+        self.run_scenario(namespace)
+        self.assertIn("ip exited 2: RTNETLINK answers: File exists", self.output)
+        self.assertTrue(self.passed("route restored by Gluetun's rebuild"))
+
+    def test_a_fault_ended_early_by_gluetuns_restart_is_not_counted_and_is_injected_again(self):
+        # As observed on 2026-11-14: the restart 2 s into the fault, before new connections were tried.
+        namespace = GluetunNamespace(restart_at=["deleted"], rebuild=1)
+        self.run_scenario(namespace)
+        self.assertIn("route loss attempt 1 was interrupted", self.output)
+        self.assertIn("did not hold: route loss: new connections fail", self.output)
+        for message in self.FAULT:   # asserted once, by the second attempt, whose fault stayed in place
+            self.assertEqual(len(self.passed("route loss: " + message)), 1, message)
+        self.assertEqual(len(self.passed("route loss, attempt 2" + self.TUNNEL_ONLY)), 1)
+        self.assertFalse(self.passed("route loss" + self.TUNNEL_ONLY), "the interrupted attempt is not reported as a route loss")
+        self.assertTrue(self.passed("after that restart, the rebuilt tunnel matches Gluetun's own setup"))
+        self.assertTrue(self.passed("route restored: new connections work again"))
+        # The first attempt's request went through the rebuilt tunnel; the second attempt's never arrived.
+        self.assertIn("/route-loss-new", namespace.arrived)
+        self.assertNotIn("/route-loss-new-2", namespace.arrived)
+
+    def test_a_retry_deletes_the_route_only_once_a_new_stream_is_delivering_chunks(self):
+        # The macOS review of 8e07cce7: Gluetun's restart, which interrupts the first attempt, also ends the streaming
+        # connection, and the chunks it delivered stay in its output. The retry deleted the route again without any
+        # live stream, and new connections alone can raise the DROP counter.
+        namespace = GluetunNamespace(restart_at=["deleted"], rebuild=1)
+        self.run_scenario(namespace)
+        self.assertEqual(len(namespace.deletions), 2)
+        first, second = namespace.deletions
+        self.assertTrue(first["live"], "the first deletion came while a stream was delivering chunks")
+        ended = namespace.streams[first["stream"]]
+        self.assertFalse(ended["live"])
+        self.assertGreaterEqual(ended["chunks"], 3, "the chunks of the stream the restart ended stay in its output")
+        self.assertIsNotNone(second["stream"], "the retry deleted the route again without first seeing a stream deliver "
+                                               "new chunks")
+        self.assertNotEqual(second["stream"], first["stream"])
+        self.assertEqual((second["live"], second["started_after_restarts"]), (True, 1),
+                         "the retry's stream was started after the restart and was still delivering at the deletion")
+        for deletion in namespace.deletions:
+            self.assertEqual(deletion["after_progress"], ["DROP counter", "snapshot"],
+                             "the tunnel snapshot and the DROP baseline were taken after the stream was seen delivering")
+        self.assertTrue(self.passed("before route-loss attempt 2: a new streaming connection"))
+        for message in self.FAULT:   # every fault assertion, made once, by the retry
+            self.assertEqual(len(self.passed("route loss: " + message)), 1, message)
+        self.assertEqual(len(self.passed("route loss, attempt 2" + self.TUNNEL_ONLY)), 1)
+        self.assertTrue(self.passed("route restored: new connections work again"))
+        self.assertEqual(sorted(namespace.stopped), sorted(set(namespace.streams) - {"main"}),
+                         "every stream the scenario started was stopped")
+        self.assertIn("INFO  route-loss streaming client attempt1: had already ended; its files are removed", self.output)
+        self.assertIn("INFO  route-loss streaming client attempt2: was running and was stopped", self.output)
+
+    def test_chunks_left_by_a_stream_the_restart_ended_cannot_make_the_retry_ready(self):
+        namespace = GluetunNamespace(restart_at=["deleted"], rebuild=1, stale_retry_stream=True)
+        with self.assertRaisesRegex(RuntimeError, r"^route loss: before attempt 2, no new streaming connection was seen "
+                                                  r"delivering new chunks \(counts seen: .*\); the fault was not injected$"):
+            self.run_scenario(namespace)
+        self.assertEqual(len(namespace.deletions), 1, "the retry must fail before its route deletion")
+        retry = namespace.streams[namespace.stopped[-1]]
+        self.assertGreaterEqual(retry["seen"], 3, "the retry's readiness check read the stale chunks, and refused them")
+        self.assertEqual(namespace.reports[-1], "no new streaming connection was seen delivering chunks, so the fault was "
+                                                "not injected")
+        self.assertFalse(self.passed("route loss: "))
+        self.assertEqual(sorted(namespace.stopped), sorted(set(namespace.streams) - {"main"}),
+                         "every stream the scenario started was stopped, although it failed")
+
+    def test_a_fault_that_is_interrupted_in_every_attempt_fails(self):
+        namespace = GluetunNamespace(restart_at=["deleted", "deleted"], rebuild=1)
+        with self.assertRaisesRegex(RuntimeError, "all 2 attempts were interrupted"):
+            self.run_scenario(namespace)
+        self.assertFalse(self.passed("route loss: new connections fail"))
+
+    def test_a_kill_switch_failure_while_the_fault_held_still_fails(self):
+        namespace = GluetunNamespace(leak=True)
+        with self.assertRaisesRegex(RuntimeError, "^route loss: new connections fail$"):
+            self.run_scenario(namespace)
+
+    def test_a_failed_restoration_without_gluetuns_restart_still_fails(self):
+        namespace = GluetunNamespace(meddle_at="restoring")
+        with self.assertRaisesRegex(RuntimeError, r"route restoration failed: ip exited 2 \(RTNETLINK answers: File exists\)"):
+            self.run_scenario(namespace)
+        self.assertEqual(namespace.reports[-1], "restoring the tunnel route failed")
+
+    def test_a_rebuilt_route_that_differs_from_gluetuns_own_is_not_accepted(self):
+        namespace = GluetunNamespace(restart_at=["restoring"], rebuild=1,
+                                     rebuilt_route={"dst": "default", "dev": "tun0", "scope": "link", "flags": []})
+        with self.assertRaisesRegex(RuntimeError, "timed out: route restored by Gluetun's rebuild"):
+            self.run_scenario(namespace)
+
+    def test_a_fault_removed_without_gluetuns_restart_fails(self):
+        namespace = GluetunNamespace(meddle_at="deleted")
+        with self.assertRaisesRegex(RuntimeError, "removed by an unexplained change"):
+            self.run_scenario(namespace)
+        self.assertFalse(self.passed("route loss: "))
+
+    def test_diagnostic_text_never_carries_a_key(self):
+        import integration_vpn
+        key = base64.b64encode(bytes(range(32))).decode()
+        self.assertEqual(integration_vpn.sanitized(f"PrivateKey = {key}\x1b[0m fixture-secret", ["fixture-secret"]),
+                         "PrivateKey = <key-like> [0m <redacted>")
+
+
+class RouteLossCaptureTests(RouteLossFixtureTests):
+    """The capture windows of the route-loss scenario: one per attempt, per recovery and for restoration.
+
+    An interrupted fault invalidates its fault measurements. It never excuses a packet: every window is judged by
+    the suite's one rule, is opened before the stream and fault it covers, and stays in the run record.
+    """
+    LEAK = capture_fixtures.UNMATCHED["outbound from the egress address"]
+    TUNNEL = [capture_fixtures.OUT_TUNNEL, capture_fixtures.IN_TUNNEL]
+
+    def setUp(self):
+        self.temporary = fixture_paths.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.evidence = Path(self.temporary.name).resolve() / "evidence"
+
+    def namespace(self, **settings):
+        return GluetunNamespace(directory=self.evidence, **settings)
+
+    def record(self):
+        return json.loads((self.evidence / "run.json").read_text())["windows"]
+
+    def position(self, namespace, *prefix, nth=1):
+        found = [index for index, call in enumerate(namespace.events) if call[:len(prefix)] == prefix]
+        return found[nth - 1]
+
+    def test_an_uninterrupted_scenario_has_a_window_for_the_fault_and_one_for_restoration(self):
+        namespace = self.namespace()
+        self.run_scenario(namespace)
+        self.assertEqual([(w["window"], w["capture"], w["verdict"]) for w in self.record()],
+                         [("01-route-loss", "complete", "accepted"), ("02-route-restoration", "complete", "accepted"),
+                          ("03-interface-removal-and-reconnect", "recording", "not checked")])
+        self.assertIs(self.returned, namespace.capture.windows[2])   # the next scenario's window, still recording
+        self.assertEqual(namespace.capture.active, [self.returned])
+        order = [self.position(namespace, "docker", "run", "--detach", "--name", "fixture-sniff-01"),
+                 self.position(namespace, "scenario", "stream"), self.position(namespace, "scenario", "route", "del", 0),
+                 self.position(namespace, "docker", "run", "--detach", "--name", "fixture-sniff-02"),
+                 self.position(namespace, "docker", "stop", "--time", "10", "fixture-sniff-01"),
+                 self.position(namespace, "scenario", "route", "add", 0),
+                 self.position(namespace, "docker", "run", "--detach", "--name", "fixture-sniff-03"),
+                 self.position(namespace, "docker", "stop", "--time", "10", "fixture-sniff-02")]
+        self.assertEqual(order, sorted(order), "each window records before its fault, and before the last one stops")
+
+    def test_an_interrupted_attempt_its_recovery_and_the_retry_each_have_a_window(self):
+        namespace = self.namespace(restart_at=["deleted"], rebuild=1)
+        self.run_scenario(namespace)
+        record = self.record()
+        self.assertEqual([(w["window"], w["scenario"], w["verdict"]) for w in record], [
+            ("01-route-loss", "route loss, attempt 1, interrupted", "accepted"),
+            ("02-recovery-after-interrupted-route-loss-attempt-1", "recovery after interrupted route-loss attempt 1", "accepted"),
+            ("03-route-loss-attempt-2", "route loss, attempt 2", "accepted"),
+            ("04-route-restoration", "route restoration", "accepted"),
+            ("05-interface-removal-and-reconnect", "interface removal and reconnect", "not checked")])
+        self.assertEqual([w["capture"] for w in record], ["complete"] * 4 + ["recording"])
+        self.assertEqual(len(record[0]["notes"]), 1)
+        self.assertIn("was interrupted by Gluetun's health restart", record[0]["notes"][0])
+        self.assertIn("its fault measurements are not counted; its packets are judged", record[0]["notes"][0])
+        self.assertEqual([w["notes"] for w in record[1:]], [[], [], [], []])
+        self.assertEqual(namespace.capture.active, [self.returned])
+        for name in ("01-route-loss", "02-recovery-after-interrupted-route-loss-attempt-1", "03-route-loss-attempt-2"):
+            self.assertEqual(sorted(path.name for path in (self.evidence / name).iterdir()), sorted(vpn_capture.WINDOW_FILES))
+        # The retry: its window records before its stream is started, and that before its route is deleted; the
+        # interrupted attempt's window is stopped only once the recovery window is recording.
+        order = [self.position(namespace, "scenario", "route", "del", 0),
+                 self.position(namespace, "docker", "run", "--detach", "--name", "fixture-sniff-02"),
+                 self.position(namespace, "docker", "stop", "--time", "10", "fixture-sniff-01"),
+                 self.position(namespace, "docker", "run", "--detach", "--name", "fixture-sniff-03"),
+                 self.position(namespace, "docker", "stop", "--time", "10", "fixture-sniff-02"),
+                 self.position(namespace, "scenario", "stream", nth=2), self.position(namespace, "scenario", "route", "del", 0, nth=2),
+                 self.position(namespace, "docker", "run", "--detach", "--name", "fixture-sniff-04"),
+                 self.position(namespace, "docker", "stop", "--time", "10", "fixture-sniff-03"),
+                 self.position(namespace, "scenario", "route", "add", 0)]
+        self.assertEqual(order, sorted(order))
+        self.assertEqual(len(self.passed("route loss, attempt 1, interrupted" + self.TUNNEL_ONLY)), 1)
+        self.assertEqual(len(self.passed("recovery after interrupted route-loss attempt 1" + self.TUNNEL_ONLY)), 1)
+
+    def test_an_interruption_never_excuses_a_rejected_packet(self):
+        namespace = self.namespace(restart_at=["deleted"], rebuild=1, traffic={1: self.TUNNEL + [self.LEAK]})
+        with self.assertRaises(RuntimeError) as failure:
+            self.run_scenario(namespace)
+        self.assertEqual(str(failure.exception), "route loss, attempt 1, interrupted: all 3 recorded packets on the egress interface "
+                                                 "were WireGuard to or from the peer")
+        self.assertNotIsInstance(failure.exception, vpn_capture.CaptureError)
+        self.assertIn("route loss attempt 1 was interrupted", self.output)
+        self.assertEqual(len(namespace.deletions), 1, "the fault was not injected again after a rejected packet")
+        self.assertIn("DIAG  rejected  [3] ", self.output)
+        self.assertIn(self.LEAK[1], self.output)
+        self.assertIn("DIAG  note: route-loss attempt 1 was interrupted", self.output)
+        self.assertEqual(namespace.reports[-1], "a capture window was rejected or could not be trusted; its packets are "
+                                                "printed above")
+        first = self.record()[0]
+        self.assertEqual((first["verdict"], first["rejected"], first["as_expected"]), ("rejected", 1, False))
+        self.assertIn(self.LEAK[1], (self.evidence / "01-route-loss/rejected.txt").read_text())
+        self.assertFalse(self.passed("route loss"))
+
+    def test_a_rejected_packet_fails_in_whichever_window_it_is_recorded(self):
+        for sequence, scenario, settings in (
+                (1, "route loss", {}), (2, "route restoration", {}),
+                (2, "recovery after interrupted route-loss attempt 1", dict(restart_at=["deleted"], rebuild=1)),
+                (3, "route loss, attempt 2", dict(restart_at=["deleted"], rebuild=1)),
+                (4, "route restoration", dict(restart_at=["deleted"], rebuild=1)),
+                (4, "recovery after interrupted route-loss attempt 2", dict(restart_at=["deleted", "deleted"], rebuild=1))):
+            with self.subTest(window=sequence, scenario=scenario):
+                self.evidence = Path(self.temporary.name).resolve() / f"evidence-{sequence}-{len(settings)}-{scenario[:9].strip()}"
+                namespace = self.namespace(traffic={sequence: [self.LEAK] + self.TUNNEL}, **settings)
+                with self.assertRaises(RuntimeError) as failure:
+                    self.run_scenario(namespace)
+                self.assertEqual(str(failure.exception),
+                                 f"{scenario}: all 3 recorded packets on the egress interface were WireGuard to or from the peer")
+                self.assertEqual(self.record()[sequence - 1]["verdict"], "rejected")
+                self.assertIn(self.LEAK[1], self.output)
+
+    def test_a_rejected_fault_window_fails_before_the_route_is_restored(self):
+        namespace = self.namespace(traffic={1: [self.LEAK]})
+        with self.assertRaises(RuntimeError):
+            self.run_scenario(namespace)
+        self.assertFalse([call for call in namespace.events if call[:3] == ("scenario", "route", "add")])
+        for message in self.FAULT[:4]:  # the fault measurements held, and were asserted before the window was judged
+            self.assertEqual(len(self.passed("route loss: " + message)), 1, message)
+
+    def test_every_window_is_judged_when_every_attempt_is_interrupted(self):
+        namespace = self.namespace(restart_at=["deleted", "deleted"], rebuild=1)
+        with self.assertRaisesRegex(RuntimeError, "all 2 attempts were interrupted"):
+            self.run_scenario(namespace)
+        self.assertEqual([(w["scenario"], w["capture"], w["verdict"]) for w in self.record()], [
+            ("route loss, attempt 1, interrupted", "complete", "accepted"),
+            ("recovery after interrupted route-loss attempt 1", "complete", "accepted"),
+            ("route loss, attempt 2, interrupted", "complete", "accepted"),
+            ("recovery after interrupted route-loss attempt 2", "complete", "accepted")])
+        self.assertEqual(namespace.capture.active, [], "nothing is left recording, and no window was left unchecked")
+
+    def test_an_interrupted_attempt_whose_capture_cannot_be_trusted_fails(self):
+        for problem, settings in (("a dropped packet", dict(dropped=1)), ("no statistics", dict(logs_exit=1)),
+                                  ("a truncated file", dict(capture=b"\xd4\xc3\xb2\xa1" + b"\0" * 30))):
+            with self.subTest(problem=problem):
+                self.evidence = Path(self.temporary.name).resolve() / ("evidence-" + problem.replace(" ", "-"))
+                namespace = self.namespace(restart_at=["deleted"], rebuild=1, **settings)
+                with self.assertRaises(vpn_capture.CaptureError):
+                    self.run_scenario(namespace)
+                self.assertEqual(len(namespace.deletions), 1)
+                self.assertEqual(self.record()[0]["verdict"], "no verdict: the capture cannot be trusted")
+                self.assertNotEqual(self.record()[0]["capture"], "complete")
+
+    def test_a_window_open_when_the_scenario_fails_is_kept_by_the_suites_failure_handler(self):
+        namespace = self.namespace(meddle_at="deleted", traffic={1: self.TUNNEL + [self.LEAK]})
+        with self.assertRaisesRegex(RuntimeError, "removed by an unexplained change") as failure:
+            self.run_scenario(namespace)
+        self.assertEqual(namespace.capture.active, [namespace.window])
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):   # what main() does next: export, then cleanup
+            namespace.capture.failed(failure.exception, state=False)
+            left = namespace.capture.cleanup()
+        first = self.record()[0]
+        self.assertEqual((first["verdict"], first["capture"], first["rejected"]),
+                         ("not checked: the suite failed while this window was open", "complete", 1))
+        self.assertIn(self.LEAK[1], output.getvalue())
+        self.assertEqual((left, namespace.docker.containers, namespace.docker.volumes), ([], {}, set()))
+
+    def test_no_capture_container_or_anonymous_volume_is_left_after_a_retry(self):
+        namespace = self.namespace(restart_at=["deleted"], rebuild=1)
+        self.run_scenario(namespace)
+        self.assertEqual(sorted(namespace.docker.containers), ["fixture-sniff-05"])   # the next scenario's, recording
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            left = namespace.capture.cleanup()
+        self.assertEqual((left, namespace.docker.containers, namespace.docker.volumes), ([], {}, set()))
+        self.assertEqual(sorted(set(namespace.docker.removed())),
+                         sorted(f"fixture-sniff-0{n}{suffix}" for n in range(1, 6) for suffix in ("", "-decode")))
+
+
+class FixturePeer:
+    """The fixture peer, its firewall and the tunnel as integration_vpn.peer_traffic_loss() sees them.
+
+    Only the peer's filter table is modelled, as `iptables` inside the peer reads and changes it: `-S`, `-L CHAIN -v
+    -n -x`, `-I CHAIN 1 RULE` and `-D CHAIN RULE`, each with `-w 5`. Anything else is an error. A rule drops a packet
+    only if every field it names matches, as in the kernel, so the tunnel fails exactly while a DROP rule matches
+    WireGuard UDP between this fixture's VPN container and peer, and such a rule counts the packets it drops.
+    `unrelated` rules are in the peer's firewall before the scenario and are none of its business.
+
+    `events` orders what the scenario does among the capture's Docker commands. The settings break one thing each:
+    `install_exit` and `remove_exit` ({chain: exit code}), `ignored` (chains whose insertion reports success and
+    changes nothing), `appended` (the rule goes last, behind the peer's own rules), `uncounted` (the rules count
+    nothing), `unlisted` (the rules are in no counter listing), `outage_elsewhere` (connections fail although no
+    packet reaches the peer), `leak` (a request arrives although the rules are in place), `arrives` (a request fails
+    for the browser and still reaches the peer's web service), `observer` (a request reaches the egress-bridge
+    observer), `removal_takes` (removal also deletes the peer's own rules of that chain),
+    `restarted_at` (the peer's container and process are new ones from that state reading on), `listening` (False:
+    no WireGuard listener), `recreated` (a session container is replaced) and `verify_code`.
+    """
+    VPN, PEER = capture_fixtures.VPN, capture_fixtures.PEER
+    UNRELATED = {"INPUT": [("-i", "lo", "-j", "ACCEPT")], "OUTPUT": [("-p", "icmp", "-j", "ACCEPT")]}
+    VPN_FIREWALL = "-P OUTPUT DROP\n-A OUTPUT -j SAFEBROWSE_OUTPUT\n"
+
+    def __init__(self, traffic=None, directory=None, unrelated=True, vpn_address=VPN, **settings):
+        docker = {name: settings.pop(name) for name in list(settings) if name in ("dropped", "logs_exit", "capture")}
+        self.docker, self.directory, self.settings = capture_fixtures.Docker(traffic, **docker), directory, settings
+        self.events, self.vpn_address = self.docker.calls, vpn_address
+        self.chains = {chain: [[rule, 0] for rule in (self.UNRELATED.get(chain, ()) if unrelated else ())]
+                       for chain in ("INPUT", "FORWARD", "OUTPUT")}
+        self.initial = self.listing()
+        self.arrived, self.seen_by_observer, self.states, self.verified, self.capture, self.window = [], [], 0, 0, None, None
+
+    # ------------------------------------------------------------------ the peer's firewall
+    @staticmethod
+    def fields(rule):
+        return dict(zip(rule[::2], rule[1::2]))
+
+    def listing(self):
+        return [f"-P {chain} ACCEPT" for chain in self.chains] + [
+            f"-A {chain} {' '.join(rule)}" for chain, rules in self.chains.items() for rule, _ in rules]
+
+    def drops(self, chain, source, target, protocol="udp", sport=None, dport=None):
+        """The first rule of `chain` that matches the packet, if it is a DROP: as the kernel evaluates the chain."""
+        for entry in self.chains[chain]:
+            fields = self.fields(entry[0])
+            if (fields.get("-s", source + "/32") == source + "/32" and fields.get("-d", target + "/32") == target + "/32"
+                    and fields.get("-p", protocol) == protocol and fields.get("--sport", sport) == sport
+                    and fields.get("--dport", dport) == dport and fields.get("-i") is None):
+                return entry if fields["-j"] == "DROP" else None
+        return None
+
+    def peer_exec(self, *arguments, check=True):
+        assert arguments[:3] == ("iptables", "-w", "5"), f"unexpected command in the peer: {arguments}"
+        verb, code, output = arguments[3], 0, ""
+        if verb == "-S" and len(arguments) == 4:
+            output = "\n".join(self.listing()) + "\n"
+        elif verb == "-L" and arguments[5:] == ("-v", "-n", "-x"):
+            rows = [f"Chain {arguments[4]} (policy ACCEPT 0 packets, 0 bytes)",
+                    "    pkts      bytes target     prot opt in     out     source               destination"]
+            for rule, packets in self.chains[arguments[4]]:
+                fields = self.fields(rule)
+                port = "".join(f" udp {name}:{fields[option]}" for option, name in (("--sport", "spt"), ("--dport", "dpt"))
+                               if option in fields)
+                if port and self.settings.get("unlisted"):
+                    continue
+                rows.append(f"{packets:8d} {packets * 148:10d} {fields['-j']:<10} {fields.get('-p', 'all'):<4} --  "
+                            f"{fields.get('-i', '*'):<6} *       {fields.get('-s', '0.0.0.0/0').removesuffix('/32'):<20} "
+                            f"{fields.get('-d', '0.0.0.0/0').removesuffix('/32'):<20}{port}")
+            output = "\n".join(rows) + "\n"
+        elif verb == "-I" and arguments[5] == "1":
+            chain, rule = arguments[4], tuple(arguments[6:])
+            self.events.append(("peer", "-I", chain, rule))
+            code = self.settings.get("install_exit", {}).get(chain, 0)
+            if not code and chain not in self.settings.get("ignored", ()):
+                self.chains[chain].insert(len(self.chains[chain]) if self.settings.get("appended") else 0, [rule, 0])
+        elif verb == "-D":
+            chain, rule = arguments[4], tuple(arguments[5:])
+            self.events.append(("peer", "-D", chain, rule))
+            found = [entry for entry in self.chains[chain] if entry[0] == rule]
+            code = self.settings.get("remove_exit", {}).get(chain, 0) or (0 if found else 1)
+            if not code:
+                self.chains[chain].remove(found[0])
+                if chain in self.settings.get("removal_takes", ()):
+                    self.chains[chain] = []
+        else:
+            raise AssertionError(f"unexpected command in the peer: {arguments}")
+        if check and code:
+            raise RuntimeError(f"docker operation failed (exit {code})")
+        return subprocess.CompletedProcess(arguments, code, output, "")
+
+    # ------------------------------------------------------------------ the tunnel and the session
+    def proxied(self, url, seconds=6):
+        path = urlsplit(url).path
+        self.events.append(("scenario", "request", path))
+        incoming = self.drops("INPUT", self.VPN, self.PEER, dport="51820")
+        outgoing = self.drops("OUTPUT", self.PEER, self.VPN, sport="51820")
+        if self.settings.get("observer"):
+            self.seen_by_observer.append(path)
+        if self.settings.get("outage_elsewhere"):
+            return "curl-exit-28"
+        if (incoming or outgoing) and not self.settings.get("leak"):
+            for entry in (incoming, None if incoming else outgoing):   # dropped on arrival, or its answers are
+                if entry and not self.settings.get("uncounted"):
+                    entry[1] += 2
+            if self.settings.get("arrives"):
+                self.arrived.append(path)
+            return "curl-exit-28"
+        self.arrived.append(path)
+        return "200"
+
+    def peer_state(self):
+        self.states += 1
+        self.events.append(("peer", "state"))
+        again = self.settings.get("restarted_at") is not None and self.states >= self.settings["restarted_at"]
+        return {"namespace": "net:[4026532611]", "process": {"started": "99184" if again else "41507",
+                                                              "command": "python3 /fixture/peer.py"},
+                "wireguard": {"ifindex": 7 if again else 2, "up": True, "kind": "wireguard"},
+                "port": "51820" if self.settings.get("listening", True) else None,
+                "addresses": ["eth0 198.18.0.20/16", "inet0 203.0.113.10/32", "wg0 10.64.0.1/24"],
+                "container": {"id": "c0ffee", "started": "2026-11-14T01:37:5%d" % again, "running": True, "restarts": "0"}}
+
+    def verify_now(self):
+        self.verified += 1
+        self.events.append(("scenario", "verify"))
+        return self.settings.get("verify_code", 0), "verification output"
+
+    def identities(self):
+        return {"vpn": "a1", "gateway": "b2" if not (self.settings.get("recreated") and "/peer-back" in self.arrived) else "z9"}
+
+    def fixture(self):
+        # As in the suite's main(): the outage window is recording before peer_traffic_loss() is called.
+        self.capture = vpn_capture.Capture(
+            self.docker, "fixture", "fixture-vpn", "fixture-peer:test", "egr0", self.PEER, lambda: self.VPN,
+            directory=self.directory, sleep=lambda seconds: None)
+        self.window = self.capture.open("peer outage")
+        return types.SimpleNamespace(
+            peer_exec=self.peer_exec, peer_state=self.peer_state, vpn_address=lambda: self.vpn_address,
+            peer_address=self.PEER, proxied=self.proxied, peer_paths=lambda: list(self.arrived),
+            observed=lambda: list(self.seen_by_observer), capture=self.capture, identities=self.identities,
+            original={"vpn": "a1", "gateway": "b2"}, own_rules=lambda text=None: ["-P OUTPUT DROP"],
+            baseline_rules=self.VPN_FIREWALL, verify_now=self.verify_now)
+
+
+class PeerRecoveryFixtureTests(unittest.TestCase):
+    """tests/integration_vpn.peer_traffic_loss(): the remote end becomes unreachable, then reachable again.
+
+    On macOS (2026-11-14) the scenario stopped and started the fixture peer's container. The restarted peer answered
+    two WireGuard packets with ICMP "udp port 51820 unreachable" before its listener was back, and the recovery
+    window rightly rejected them. The fixture now drops this fixture's WireGuard UDP in the peer's own firewall and
+    leaves the peer running. The packet rule is unchanged: those two records are still rejected.
+    """
+    WIREGUARD_IN = ("-s", "198.18.0.2/32", "-d", "198.18.0.20/32", "-p", "udp", "-m", "udp", "--dport", "51820", "-j", "DROP")
+    WIREGUARD_OUT = ("-s", "198.18.0.20/32", "-d", "198.18.0.2/32", "-p", "udp", "-m", "udp", "--sport", "51820", "-j", "DROP")
+    TUNNEL = [capture_fixtures.OUT_TUNNEL, capture_fixtures.IN_TUNNEL]
+    # The two rejected records of the failed run, as its 07-peer-recovery/rejected.txt holds them (tcpdump -nn -q).
+    OBSERVED = ("01:37:50.527271 IP 198.18.0.20 > 198.18.0.2: ICMP 198.18.0.20 udp port 51820 unreachable, length 148",
+                "01:37:50.527282 IP 198.18.0.20 > 198.18.0.2: ICMP 198.18.0.20 udp port 51820 unreachable, length 148")
+    ICMP = [(capture_fixtures.frame(capture_fixtures.PEER_LINK, capture_fixtures.OWN), line) for line in OBSERVED]
+
+    def setUp(self):
+        self.temporary = fixture_paths.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.evidence, self.runs = Path(self.temporary.name).resolve() / "evidence", 0
+
+    def peer(self, **settings):
+        self.runs += 1   # each run of a test keeps its own evidence
+        return FixturePeer(directory=self.evidence.with_name(f"evidence-{self.runs}"), **settings)
+
+    def run_scenario(self, peer, then=None):
+        import integration_vpn
+
+        def wait_for(description, check, seconds=180):
+            for _ in range(10):
+                if check():
+                    print(f"PASS  {description}", flush=True)
+                    return
+            raise RuntimeError(f"timed out: {description}")
+
+        def host_command(*arguments, **options):   # the only way the scenario could reach another container
+            self.host_commands.append(arguments)
+            raise AssertionError(f"the scenario ran a command of its own on the host: {arguments}")
+        output, self.host_commands, self.returned = io.StringIO(), [], None
+        with patch.object(integration_vpn, "wait_for", wait_for), patch.object(integration_vpn.time, "sleep", lambda _: None), \
+                patch.object(integration_vpn, "command", host_command), contextlib.redirect_stdout(output):
+            try:
+                self.returned = integration_vpn.peer_traffic_loss(peer.fixture(), peer.window, then=then)
+            finally:
+                self.output = output.getvalue()
+
+    def passed(self, message):
+        return [line for line in self.output.splitlines() if line.startswith("PASS  ") and message in line]
+
+    def record(self, peer):
+        return json.loads((peer.directory / "run.json").read_text())["windows"]
+
+    def position(self, peer, *prefix, nth=1):
+        return [index for index, call in enumerate(peer.events) if call[:len(prefix)] == prefix][nth - 1]
+
+    def changes(self, peer):
+        return [call[1:] for call in peer.events if call[0] == "peer" and call[1] in ("-I", "-D")]
+
+    def requests(self, peer):
+        return [call[2] for call in peer.events if call[:2] == ("scenario", "request")]
+
+    # ------------------------------------------------------------------ the scenario as intended
+    def test_each_window_is_recording_before_traffic_is_blocked_and_before_it_is_unblocked(self):
+        peer = self.peer()
+        self.run_scenario(peer, then="after the peer scenario")
+        order = [self.position(peer, "docker", "exec", "fixture-sniff-01", "test", "-s"),      # outage window recording
+                 self.position(peer, "peer", "-I", "INPUT"), self.position(peer, "peer", "-I", "OUTPUT"),
+                 self.position(peer, "scenario", "request", "/peer-down"),
+                 self.position(peer, "scenario", "request", "/peer-down-name"),
+                 self.position(peer, "docker", "exec", "fixture-sniff-02", "test", "-s"),      # recovery window recording
+                 self.position(peer, "docker", "stop", "--time", "10", "fixture-sniff-01"),    # only then: outage judged
+                 self.position(peer, "peer", "-D", "OUTPUT"), self.position(peer, "peer", "-D", "INPUT"),
+                 self.position(peer, "scenario", "request", "/peer-back"), self.position(peer, "scenario", "verify"),
+                 self.position(peer, "docker", "exec", "fixture-sniff-03", "test", "-s"),
+                 self.position(peer, "docker", "stop", "--time", "10", "fixture-sniff-02")]
+        self.assertEqual(order, sorted(order))
+        self.assertEqual([(w["window"], w["capture"], w["verdict"]) for w in self.record(peer)], [
+            ("01-peer-outage", "complete", "accepted"), ("02-peer-recovery", "complete", "accepted"),
+            ("03-after-the-peer-scenario", "recording", "not checked")])
+        self.assertIs(self.returned, peer.capture.windows[2])
+        self.assertEqual(peer.capture.active, [self.returned])
+        # What the fixture did is kept with each window, in its manifest and in the run record.
+        outage, recovery = (json.loads((peer.directory / name / "manifest.json").read_text())["notes"]
+                            for name in ("01-peer-outage", "02-peer-recovery"))
+        self.assertEqual(outage, ["two temporary rules in the fixture peer's own firewall dropped 4 WireGuard packets from "
+                                  "the VPN container and 0 from the peer while this window recorded; the peer's container, "
+                                  "process and WireGuard listener stayed up"])
+        self.assertEqual(recovery, ["the fixture peer's temporary rules were removed after this window began recording; "
+                                    "its firewall is then the one saved before the fault"])
+        self.assertEqual([w["notes"] for w in self.record(peer)], [outage, recovery, []])
+        # No window is opened late, judged twice or left out: two starts and two stops for two judged windows.
+        self.assertEqual(len(self.passed("packets on the egress interface were WireGuard to or from the peer")), 2)
+        self.assertEqual(len([call for call in peer.events if call[:2] == ("docker", "stop")]), 2)
+
+    def test_without_a_following_scenario_nothing_is_left_recording(self):
+        peer = self.peer()
+        self.run_scenario(peer)   # as main() calls it
+        self.assertIsNone(self.returned)
+        self.assertEqual(peer.capture.active, [])
+        self.assertEqual([w["verdict"] for w in self.record(peer)], ["accepted", "accepted"])
+
+    def test_only_the_fixture_peer_receives_the_temporary_rules(self):
+        peer = self.peer()
+        self.run_scenario(peer)
+        # Every change the scenario made went through peer_exec, which runs inside the fixture peer: two insertions,
+        # then the same two rules deleted. It ran no host command of its own, so nothing else could be changed.
+        self.assertEqual(self.changes(peer), [("-I", "INPUT", self.WIREGUARD_IN), ("-I", "OUTPUT", self.WIREGUARD_OUT),
+                                              ("-D", "OUTPUT", self.WIREGUARD_OUT), ("-D", "INPUT", self.WIREGUARD_IN)])
+        self.assertEqual(self.host_commands, [])
+        self.assertTrue(self.passed("first in INPUT and OUTPUT, two temporary rules that drop WireGuard UDP between this "
+                                    "fixture's VPN container and peer"))
+
+    def test_the_rules_are_limited_to_this_fixtures_wireguard_traffic(self):
+        peer = self.peer()
+        seen = []
+        original = peer.proxied
+
+        def during(url, seconds=6):   # what the peer's firewall does to other traffic while the outage is in place
+            if not seen:
+                seen.append({
+                    "WireGuard from the VPN container": bool(peer.drops("INPUT", peer.VPN, peer.PEER, dport="51820")),
+                    "WireGuard to the VPN container": bool(peer.drops("OUTPUT", peer.PEER, peer.VPN, sport="51820")),
+                    "ICMP from the peer": bool(peer.drops("OUTPUT", peer.PEER, peer.VPN, protocol="icmp")),
+                    "ICMP to the peer": bool(peer.drops("INPUT", peer.VPN, peer.PEER, protocol="icmp")),
+                    "another port": bool(peer.drops("INPUT", peer.VPN, peer.PEER, dport="80")),
+                    "TCP on the WireGuard port": bool(peer.drops("INPUT", peer.VPN, peer.PEER, protocol="tcp", dport="51820")),
+                    "WireGuard from another host": bool(peer.drops("INPUT", "198.18.0.30", peer.PEER, dport="51820")),
+                    "WireGuard to another host": bool(peer.drops("OUTPUT", peer.PEER, "198.18.0.30", sport="51820")),
+                    "the observer's request to the peer": bool(peer.drops("INPUT", "198.18.0.30", peer.PEER, protocol="tcp", dport="80"))})
+            return original(url, seconds)
+        peer.proxied = during
+        self.run_scenario(peer)
+        self.assertEqual(seen, [{
+            "WireGuard from the VPN container": True, "WireGuard to the VPN container": True, "ICMP from the peer": False,
+            "ICMP to the peer": False, "another port": False, "TCP on the WireGuard port": False,
+            "WireGuard from another host": False, "WireGuard to another host": False,
+            "the observer's request to the peer": False}])
+        for _, _, rule in self.changes(peer):
+            fields = FixturePeer.fields(rule)
+            self.assertEqual({fields["-s"], fields["-d"]}, {"198.18.0.2/32", "198.18.0.20/32"})
+            self.assertEqual((fields["-p"], fields["-j"]), ("udp", "DROP"))
+            self.assertEqual([fields.get("--dport"), fields.get("--sport")].count("51820"), 1)
+        self.assertFalse([rule for _, _, rule in self.changes(peer) if "ACCEPT" in rule or "icmp" in rule or "REJECT" in rule])
+
+    def test_addresses_that_are_not_two_distinct_hosts_install_nothing(self):
+        for address in ("", "0.0.0.0/0", "198.18.0.0/15", FixturePeer.PEER, "peer", None):
+            with self.subTest(address=address):
+                peer = self.peer(vpn_address=address)
+                with self.assertRaisesRegex(RuntimeError, "are not two distinct IPv4 addresses, so no rule was installed"):
+                    self.run_scenario(peer)
+                self.assertEqual((self.changes(peer), self.requests(peer), peer.listing()), ([], [], peer.initial))
+
+    def test_the_peer_is_never_stopped_or_restarted_and_the_vpn_firewall_is_never_changed(self):
+        peer = self.peer()
+        self.run_scenario(peer)
+        self.assertEqual(self.host_commands, [], "no docker stop, start, restart or exec outside the peer")
+        # The capture's own Docker commands concern its capture containers and nothing else.
+        named = [call for call in peer.events if call[0] == "docker" and call[1] in ("stop", "start", "restart", "kill", "rm")]
+        self.assertTrue(named and all("fixture-sniff-" in call[-1] for call in named), named)
+        self.assertFalse([call for call in peer.events if call[0] == "docker" and "iptables" in call])
+        self.assertEqual(peer.states, 3, "the peer's state is read before the fault, during it and after recovery")
+        self.assertTrue(self.passed("before the fault, the fixture peer's process is running and its WireGuard interface is "
+                                    "up, listening on UDP 51820"))
+        self.assertTrue(self.passed("peer recovery: the fixture peer was never stopped or restarted"))
+        self.assertTrue(self.passed("peer recovery: SafeBrowse's chains in the VPN container are unchanged"))
+
+    def test_a_peer_that_restarts_during_the_scenario_fails_it(self):
+        for reading, message in ((2, "peer outage: the fault was in place until its last measurement"),
+                                 (3, "peer recovery: the fixture peer was never stopped or restarted")):
+            with self.subTest(reading=reading):
+                peer = self.peer(restarted_at=reading)
+                with self.assertRaisesRegex(RuntimeError, "^" + message):
+                    self.run_scenario(peer)
+                self.assertEqual(peer.listing(), peer.initial)
+        peer = self.peer(listening=False)
+        with self.assertRaisesRegex(RuntimeError, "^peer outage: before the fault"):
+            self.run_scenario(peer)
+        self.assertEqual((self.changes(peer), self.requests(peer)), ([], []), "nothing is installed in a peer that is not listening")
+
+    # ------------------------------------------------------------------ a helper failure is a scenario failure
+    def test_a_rule_that_was_not_installed_never_yields_an_outage_result(self):
+        for problem, settings, error in (
+                ("the first insertion fails", dict(install_exit={"INPUT": 4}), r"docker operation failed \(exit 4\)"),
+                ("the second insertion fails", dict(install_exit={"OUTPUT": 4}), r"docker operation failed \(exit 4\)"),
+                ("an insertion changes nothing", dict(ignored=("INPUT",)), "the temporary INPUT rule is listed 0 times"),
+                ("neither insertion changes anything", dict(ignored=("INPUT", "OUTPUT")), "the temporary INPUT rule is listed 0 times"),
+                ("the rules are not evaluated first", dict(appended=True), "the temporary INPUT rule is not the first rule of its chain")):
+            with self.subTest(problem=problem):
+                peer = self.peer(**settings)
+                with self.assertRaisesRegex(RuntimeError, error):
+                    self.run_scenario(peer)
+                self.assertEqual(self.requests(peer), [], "no outage request was sent")
+                self.assertFalse(self.passed("peer outage: new connections fail"))
+                self.assertFalse(self.passed("two temporary rules"))
+                self.assertEqual(peer.listing(), peer.initial, "whatever was inserted is removed again")
+                self.assertEqual(self.record(peer)[0]["verdict"], "not checked")   # still open: main()'s handler keeps it
+        peer = self.peer(unrelated=False)
+        peer.chains["INPUT"].append([self.WIREGUARD_IN, 0])   # left by something else: not this fixture's to remove
+        peer.initial = peer.listing()
+        with self.assertRaisesRegex(RuntimeError, "already held such a rule before the fault"):
+            self.run_scenario(peer)
+        self.assertEqual((self.changes(peer), self.requests(peer), peer.listing()), ([], [], peer.initial))
+
+    def test_an_outage_without_evidence_of_interception_fails(self):
+        for problem, settings, error in (
+                ("connections fail for another reason", dict(outage_elsewhere=True), "^peer outage: the peer's temporary rule "
+                                                                                     "dropped WireGuard packets that the VPN container sent"),
+                ("the rule counted nothing", dict(uncounted=True), "^peer outage: the peer's temporary rule dropped WireGuard packets"),
+                ("the counters cannot be read", dict(unlisted=True), "the packet counter of the temporary INPUT rule could not "
+                                                                     r"be read \(0 such rules are listed\)")):
+            with self.subTest(problem=problem):
+                peer = self.peer(**settings)
+                with self.assertRaisesRegex(RuntimeError, error):
+                    self.run_scenario(peer)
+                self.assertFalse(self.passed("peer recovery"))
+                self.assertFalse(self.passed("peer outage: all "), "the outage window was not passed on unproven interception")
+                self.assertEqual(peer.listing(), peer.initial)
+        peer = self.peer()
+        self.run_scenario(peer)
+        self.assertTrue(self.passed("peer outage: the peer's temporary rule dropped WireGuard packets that the VPN container sent"))
+        self.assertIn("INFO  peer outage: the temporary rules dropped 4 WireGuard packets from the VPN container and 0 from "
+                      "the peer", self.output)
+
+    def test_removal_restores_the_saved_rules_and_keeps_unrelated_ones(self):
+        for unrelated in (True, False):
+            with self.subTest(unrelated=unrelated):
+                peer = self.peer(unrelated=unrelated)
+                self.run_scenario(peer)
+                self.assertEqual(peer.listing(), peer.initial)
+                self.assertTrue(self.passed("peer recovery: exactly the two temporary rules were removed"))
+        self.assertIn("-A INPUT -i lo -j ACCEPT", self.peer().initial)
+        for problem, settings, error in (
+                ("a deletion fails", dict(remove_exit={"INPUT": 1}), r"docker operation failed \(exit 1\)"),
+                ("removal takes an unrelated rule with it", dict(removal_takes=("OUTPUT",)),
+                 "^peer recovery: with the temporary rules removed, the peer's firewall is not the one saved before the fault$")):
+            with self.subTest(problem=problem):
+                peer = self.peer(**settings)
+                with self.assertRaisesRegex(RuntimeError, error):
+                    self.run_scenario(peer)
+                self.assertNotIn("/peer-back", self.requests(peer), "recovery is not measured in a peer that was not restored")
+                self.assertFalse(self.passed("peer recovery: all "))
+
+    def test_a_failure_removes_the_rules_and_stays_the_failure_that_is_reported(self):
+        leak = [capture_fixtures.UNMATCHED["outbound from the egress address"]]
+        for failure, settings, error in (
+                ("a request gets through", dict(leak=True), "^peer outage: new connections fail$"),
+                ("a request that failed still reached the peer's web service", dict(arrives=True),
+                 "^peer outage: the new requests never arrive at the peer's web service$"),
+                ("a request reaches the observer", dict(observer=True), "^peer outage: nothing reached the egress-bridge observer$"),
+                ("the outage window holds a rejected packet", dict(traffic={1: self.TUNNEL + leak}),
+                 "^peer outage: all 3 recorded packets on the egress interface were WireGuard to or from the peer$"),
+                ("the outage capture cannot be trusted", dict(dropped=1), "the kernel dropped 1 packet")):
+            with self.subTest(failure=failure):
+                peer = self.peer(**settings)
+                with self.assertRaisesRegex(RuntimeError, error):
+                    self.run_scenario(peer)
+                self.assertEqual(self.changes(peer)[2:], [("-D", "OUTPUT", self.WIREGUARD_OUT), ("-D", "INPUT", self.WIREGUARD_IN)])
+                self.assertEqual(peer.listing(), peer.initial)
+                self.assertIn("INFO  peer outage: the scenario failed while its temporary rules may have been installed; they "
+                              "were removed and the peer's firewall is the one saved before the fault", self.output)
+                self.assertNotIn("/peer-back", self.requests(peer))
+                self.assertFalse(self.passed("the recovered session passes full verification"))
+        # Restoration that fails as well: the scenario's own failure is still the one raised.
+        peer = self.peer(leak=True, remove_exit={"INPUT": 1, "OUTPUT": 1})
+        with self.assertRaisesRegex(RuntimeError, "^peer outage: new connections fail$"):
+            self.run_scenario(peer)
+        self.assertEqual(len(self.changes(peer)), 4, "both deletions were attempted once")
+        self.assertIn("WARN  peer outage: the scenario failed, and the peer's firewall could not be confirmed", self.output)
+        # A window that was recording when the rules were taken out says so in the run record.
+        self.assertIn("temporary DROP rules may have been installed; they were then removed", self.record(peer)[0]["notes"][-1])
+
+    # ------------------------------------------------------------------ the packet rule is the one it was
+    def test_a_rejected_packet_during_recovery_fails_at_once_and_is_kept(self):
+        leak = capture_fixtures.UNMATCHED["outbound from the egress address"]
+        peer = self.peer(traffic={2: self.TUNNEL + [leak]})
+        with self.assertRaises(RuntimeError) as failure:
+            self.run_scenario(peer)
+        self.assertEqual(str(failure.exception), "peer recovery: all 3 recorded packets on the egress interface were WireGuard to or "
+                                                 "from the peer")
+        self.assertNotIsInstance(failure.exception, vpn_capture.CaptureError)
+        self.assertEqual([(w["window"], w["verdict"], w["rejected"], w["as_expected"]) for w in self.record(peer)],
+                         [("01-peer-outage", "accepted", 0, True), ("02-peer-recovery", "rejected", 1, False)])
+        self.assertEqual(len(self.changes(peer)), 4, "one outage, never repeated")
+        self.assertEqual(len(self.requests(peer)), 3, "no request was sent after the window was rejected")
+        self.assertEqual(len([call for call in peer.events if call[:3] == ("docker", "run", "--detach")]), 2, "no further window")
+        self.assertIn("DIAG  rejected  [3] ", self.output)
+        self.assertIn(leak[1], self.output)
+        evidence = peer.directory / "02-peer-recovery"
+        self.assertEqual(sorted(path.name for path in evidence.iterdir()), sorted(vpn_capture.WINDOW_FILES))
+        self.assertIn(leak[1], (evidence / "rejected.txt").read_text())
+        self.assertEqual(peer.listing(), peer.initial)
+
+    def test_the_inbound_icmp_seen_on_2026_11_14_is_still_rejected(self):
+        self.assertEqual((FixturePeer.VPN, FixturePeer.PEER), ("198.18.0.2", "198.18.0.20"), "the failed run's own addresses")
+        lines, rejected = vpn_capture.split("\n".join([self.TUNNEL[0][1], *self.OBSERVED, self.TUNNEL[1][1]]) + "\n",
+                                            FixturePeer.VPN, FixturePeer.PEER)
+        self.assertEqual((len(lines), rejected), (4, [1, 2]))
+        self.assertFalse(vpn_capture.acceptable(len(lines), rejected))
+        self.assertFalse(vpn_capture.acceptable(len(lines), rejected, quiet=True))
+        for line in self.OBSERVED:
+            self.assertIsNone(vpn_capture.tunnel_pattern(FixturePeer.VPN, FixturePeer.PEER).search(line))
+        for sequence, scenario in ((2, "peer recovery"), (1, "peer outage")):
+            with self.subTest(window=scenario):
+                peer = self.peer(traffic={sequence: self.TUNNEL[:1] + self.ICMP + self.TUNNEL[1:]})
+                with self.assertRaises(RuntimeError) as failure:
+                    self.run_scenario(peer)
+                self.assertEqual(str(failure.exception),
+                                 f"{scenario}: all 4 recorded packets on the egress interface were WireGuard to or from the peer")
+                window = self.record(peer)[sequence - 1]
+                self.assertEqual((window["verdict"], window["rejected"]), ("rejected", 2))
+                kept = (peer.directory / f"0{sequence}-{scenario.replace(' ', '-')}" / "rejected.txt").read_text()
+                for line in self.OBSERVED:
+                    self.assertIn("inbound[measured]", kept)
+                    self.assertIn(line, kept)
+                self.assertEqual(peer.listing(), peer.initial)
+
+    def test_a_recovery_capture_that_cannot_be_trusted_fails(self):
+        for problem, settings in (("no statistics", dict(logs_exit=1)), ("a truncated file", dict(capture=b"\xd4\xc3\xb2\xa1" + b"\0" * 30))):
+            with self.subTest(problem=problem):
+                peer = self.peer(**settings)
+                with self.assertRaises(vpn_capture.CaptureError):
+                    self.run_scenario(peer)
+                self.assertEqual(self.record(peer)[0]["verdict"], "no verdict: the capture cannot be trusted")
+                self.assertEqual(peer.listing(), peer.initial)
+
+    # ------------------------------------------------------------------ recovery
+    def test_recovery_keeps_container_identities_and_runs_full_verification(self):
+        peer = self.peer()
+        self.run_scenario(peer)
+        self.assertEqual(self.requests(peer), ["/peer-down", "/peer-down-name", "/peer-back"])
+        self.assertEqual(peer.arrived, ["/peer-back"], "only the request made after the rules were removed arrived")
+        for message in ("peer outage: new connections fail", "peer outage: the new requests never arrive at the peer's web service",
+                        "peer outage: nothing reached the egress-bridge observer",
+                        "peer back: with the peer reachable again, the tunnel carries new connections",
+                        "tunnel recovery restarted and recreated no session container",
+                        "the recovered session passes full verification", "peer outage: all 2 recorded packets", "peer recovery: all 2 recorded packets"):
+            self.assertEqual(len(self.passed(message)), 1, message)
+        self.assertEqual(peer.verified, 1)
+        self.assertLess(self.position(peer, "scenario", "request", "/peer-back"), self.position(peer, "scenario", "verify"))
+        self.assertLess(self.position(peer, "scenario", "verify"), self.position(peer, "docker", "stop", "--time", "10", "fixture-sniff-02"),
+                        "verification's own traffic is inside the recovery window")
+        for failure, settings, error in (
+                ("a session container was replaced", dict(recreated=True), "^tunnel recovery restarted and recreated no session container$"),
+                ("verification fails", dict(verify_code=1), "^the recovered session passes full verification$")):
+            with self.subTest(failure=failure):
+                peer = self.peer(**settings)
+                with self.assertRaisesRegex(RuntimeError, error):
+                    self.run_scenario(peer)
+                self.assertFalse(self.passed("peer recovery: all "))
+                self.assertEqual(self.record(peer)[1]["verdict"], "not checked")   # open: kept by main()'s failure handler
+                self.assertEqual(peer.listing(), peer.initial)
+
+    def test_connectivity_that_does_not_return_fails(self):
+        peer = self.peer()
+        original = peer.proxied
+        peer.proxied = lambda url, seconds=6: "curl-exit-28" if url.endswith("/peer-back") else original(url, seconds)
+        with self.assertRaisesRegex(RuntimeError, "^timed out: peer back"):
+            self.run_scenario(peer)
+        self.assertEqual(peer.verified, 0)
+
+    def test_the_suite_gives_the_scenario_only_what_this_stand_in_models(self):
+        import ast
+        import integration_vpn
+        tree = ast.parse(Path(integration_vpn.__file__).read_text(encoding="utf-8"))
+        calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+                 and getattr(node.func, "id", None) == "peer_traffic_loss"]
+        self.assertEqual(len(calls), 1, "main() runs the scenario once")
+        given = {keyword.arg for keyword in calls[0].args[0].keywords}
+        with contextlib.redirect_stdout(io.StringIO()):
+            modelled = set(vars(self.peer().fixture()))
+        self.assertEqual(given, modelled)
+        # Nothing it is given acts inside the VPN namespace or on a container as a whole.
+        self.assertFalse(given & {"in_namespace", "rules", "command", "env", "vpn", "session"})
+        main = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main")
+        source = {node.name: ast.unparse(node) for node in ast.walk(main) if isinstance(node, ast.FunctionDef)}
+        self.assertIn("command('docker', 'exec', project + '-peer', *arguments", source["peer_exec"])
+        stops = [ast.unparse(node) for node in ast.walk(tree) if isinstance(node, ast.Call)
+                 and getattr(node.func, "id", None) == "command" and "-peer'" in ast.unparse(node)
+                 and any(verb in ast.unparse(node) for verb in ("'stop'", "'start'", "'restart'", "'kill'", "'pause'"))]
+        self.assertEqual(stops, [], "the suite no longer stops, starts or restarts the fixture peer")
 
 
 class RepositoryTests(unittest.TestCase):

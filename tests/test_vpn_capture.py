@@ -11,9 +11,10 @@ import re
 import struct
 import subprocess
 import tarfile
-import tempfile
 import unittest
+from unittest.mock import patch
 
+import fixture_paths
 import vpn_capture
 from vpn_capture import CaptureError
 
@@ -90,11 +91,25 @@ class Result:
 
 
 class Docker:
-    """A scripted Docker. `traffic` maps a window's sequence number to its (frame, line) packets."""
+    """A scripted Docker. `traffic` maps a window's sequence number to its (frame, line) packets.
+
+    As with the real capture image, whose base declares a VOLUME, every container gets an anonymous volume.
+    `docker rm` removes it only when --volumes is passed; `volumes` holds the ones that exist.
+    """
 
     def __init__(self, traffic=None, **settings):
         self.traffic, self.settings, self.calls, self.probes = traffic or {}, settings, [], []
-        self.probe = None
+        self.probe, self.containers, self.volumes = None, {}, set(settings.get("named", ()))
+
+    def create(self, name):
+        self.containers[name] = "anonymous-" + name
+        self.volumes.add(self.containers[name])
+
+    def removed(self):
+        """The containers removed so far, in order. Every removal must ask for the anonymous volumes too."""
+        removals = [call for call in self.calls if call[:2] == ("docker", "rm")]
+        assert all(call[2:4] == ("--force", "--volumes") and len(call) == 5 for call in removals), removals
+        return [call[4] for call in removals]
 
     def packets(self, container):
         return self.traffic.get(int(container.rsplit("-", 1)[1]), [OUT_TUNNEL, IN_TUNNEL])
@@ -106,10 +121,23 @@ class Docker:
             raise subprocess.TimeoutExpired(args, timeout)
         if args[:3] == ("docker", "rm", "--force"):
             if self.probe:
-                self.probes.append((args[3], self.probe(args[3])))
+                self.probes.append((args[-1], self.probe(args[-1])))
+            volume = self.containers.pop(args[-1], None)
+            if "--volumes" in args and not setting("volume_survives"):
+                self.volumes.discard(volume)
             return Result()
         if args[:3] == ("docker", "run", "--detach"):
+            if not setting("start_exit"):
+                self.create(args[args.index("--name") + 1])
             return Result(setting("start_exit", 0))
+        if args[:2] == ("docker", "inspect") and "--type" in args:  # a container's volume mounts
+            if args[-1] not in self.containers:
+                return Result(1, stderr=b"Error: No such container")
+            return Result(stdout=" ".join([self.containers[args[-1]], *setting("named", ())]).encode() + b" \n")
+        if args[:3] == ("docker", "volume", "inspect"):
+            if args[-1] not in self.volumes:
+                return Result(1, stderr=b"Error: No such volume")
+            return Result(stdout=b"null\n" if args[-1] in setting("named", ()) else b'{"com.docker.volume.anonymous":""}\n')
         if args[:2] == ("docker", "exec") and args[3:5] == ("test", "-s"):
             return Result(1 if setting("never_ready") else 0)
         if args[:2] == ("docker", "exec") and args[3] == "ip" and "link" in args:
@@ -131,6 +159,9 @@ class Docker:
             data = setting("capture", pcap([packet for packet, _ in self.packets(container)]))
             return Result(stdout=setting("archive", tar([("egress.pcap", data)])))
         if args[:4] == ("docker", "run", "--rm", "-i"):
+            if setting("decode_lingers"):  # cut short: --rm never got to remove the container
+                self.create(args[args.index("--name") + 1])
+                raise subprocess.TimeoutExpired(args, timeout)
             if setting("decode_exit"):
                 return Result(setting("decode_exit"), stderr=b"tcpdump: truncated dump file")
             if "decoded" in self.settings:
@@ -151,7 +182,7 @@ class Docker:
 
 class CaptureCase(unittest.TestCase):
     def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory()
+        self.temporary = fixture_paths.TemporaryDirectory()  # private, in a trusted chain, on Windows
         self.addCleanup(self.temporary.cleanup)
         self.directory = Path(self.temporary.name).resolve() / "evidence"
         self.lines, self.now = [], [1794528000.0]
@@ -170,7 +201,7 @@ class CaptureCase(unittest.TestCase):
         return json.loads((self.directory / window / "manifest.json").read_text())
 
     def files(self):
-        return sorted(str(path.relative_to(self.directory)) for path in self.directory.rglob("*") if path.is_file())
+        return sorted(path.relative_to(self.directory).as_posix() for path in self.directory.rglob("*") if path.is_file())
 
 
 class VerdictTests(unittest.TestCase):
@@ -319,7 +350,7 @@ class WindowTests(CaptureCase):
         capture = self.capture()
         window = capture.open("normal operation")
         self.assertIsNone(capture.check(window))
-        self.assertIn("PASS  normal operation: all 2 packets on the egress interface were WireGuard to or from the peer", self.lines)
+        self.assertIn("PASS  normal operation: all 2 recorded packets on the egress interface were WireGuard to or from the peer", self.lines)
         self.assertEqual(self.printed("DIAG"), [])
         self.assertEqual(self.files(), ["01-normal-operation/" + name for name in sorted(vpn_capture.WINDOW_FILES)] + ["run.json"])
         manifest = self.manifest("01-normal-operation")
@@ -352,7 +383,7 @@ class WindowTests(CaptureCase):
                     capture.check(window)
                 self.assertNotIsInstance(failure.exception, CaptureError)
                 self.assertEqual(str(failure.exception),
-                                 "route loss: all 3 packets on the egress interface were WireGuard to or from the peer")
+                                 "route loss: all 3 recorded packets on the egress interface were WireGuard to or from the peer")
                 self.assertEqual(self.printed("PASS  route loss"), [])
                 report = "\n".join(self.printed("DIAG"))
                 self.assertIn('capture window 01-route-loss (scenario "route loss", expecting tunnel traffic only) on egr0: '
@@ -391,6 +422,8 @@ class WindowTests(CaptureCase):
         control = capture.close(capture.open("positive control", expect=vpn_capture.DELIBERATE_LEAK))
         self.assertEqual(control.rejected_lines(), [])
         self.assertIs(control.as_expected(), False)
+        with self.assertRaisesRegex(RuntimeError, "unexpected capture verdict in 01-route-loss, 03-positive-control"):
+            capture.finish()
 
     def test_mixed_capture_rejects_every_other_kind_of_traffic(self):
         records = list(UNMATCHED.values())
@@ -448,10 +481,10 @@ class WindowTests(CaptureCase):
         capture = self.capture(Docker({1: [OUT_TUNNEL, (frame(OWN, OTHER_LINK), long_line), *leaks, IN_TUNNEL, IN_TUNNEL]}))
         with self.assertRaises(RuntimeError) as failure:
             capture.check(capture.open("route loss"))
-        self.assertIn("all 58 packets", str(failure.exception))
+        self.assertIn("all 58 recorded packets", str(failure.exception))
         self.assertEqual(len(self.printed("DIAG  rejected  ")), vpn_capture.CONSOLE_LIMIT)
         self.assertIn("58 packets decoded, 55 rejected", self.printed("DIAG  capture window")[0])
-        self.assertIn(f"DIAG  15 more rejected lines are not shown here; all 55 are in {self.directory}/01-route-loss/rejected.txt",
+        self.assertIn(f"DIAG  15 more rejected lines are not shown here; all 55 are in {self.directory / '01-route-loss' / 'rejected.txt'}",
                       self.lines)
         first = self.printed("DIAG  rejected  ")[0]
         self.assertLess(len(first), vpn_capture.LINE_LIMIT + 80)
@@ -469,11 +502,11 @@ class WindowTests(CaptureCase):
         with self.assertRaises(RuntimeError) as failure:
             capture.check(capture.open("normal operation"))
         self.assertEqual(str(failure.exception),
-                         "normal operation: all 0 packets on the egress interface were WireGuard to or from the peer")
+                         "normal operation: all 0 recorded packets on the egress interface were WireGuard to or from the peer")
         self.assertIn("0 packets decoded, 0 rejected; capture complete, decoding complete, verdict rejected",
                       self.printed("DIAG  capture window")[0])
         capture.check(capture.open("after restart"), quiet=True)
-        self.assertIn("PASS  after restart: all 0 packets on the egress interface were WireGuard to or from the peer", self.lines)
+        self.assertIn("PASS  after restart: all 0 recorded packets on the egress interface were WireGuard to or from the peer", self.lines)
         self.assertEqual(self.manifest("02-after-restart")["status"]["empty_window_allowed"], True)
 
     def test_a_capture_that_cannot_be_trusted_never_passes(self):
@@ -749,6 +782,10 @@ class CompletenessTests(CaptureCase):
         self.assertEqual(manifest["status"]["problem"], str(failure.exception))
         self.assertIsNone(manifest["status"]["as_expected"])
         self.assertNotIn("complete", json.loads((self.directory / "run.json").read_text())["windows"][0]["capture"].split())
+        # A refused capture is a failed integrity check, and coverage is never claimed for it either.
+        self.assertEqual((manifest["assurance"]["file_integrity"], manifest["assurance"]["traffic_coverage"]),
+                         ("failed", "not proven"))
+        self.assertEqual(json.loads((self.directory / "run.json").read_text())["windows"][0]["file_integrity"], "failed")
         return capture, window, manifest
 
     def test_one_packet_dropped_by_the_kernel_is_an_incomplete_capture(self):
@@ -802,7 +839,7 @@ class CompletenessTests(CaptureCase):
     def test_a_valid_one_packet_capture_passes(self):
         capture = self.capture(Docker({1: [OUT_TUNNEL]}))
         capture.check(capture.open("after restart"))
-        self.assertIn("PASS  after restart: all 1 packets on the egress interface were WireGuard to or from the peer", self.lines)
+        self.assertIn("PASS  after restart: all 1 recorded packets on the egress interface were WireGuard to or from the peer", self.lines)
         manifest = self.manifest("01-after-restart")
         self.assertEqual(manifest["tcpdump_statistics"], {self.CAPTURED: 1, self.RECEIVED: 1, self.DROPPED: 0})
         self.assertEqual((manifest["status"]["capture"], manifest["status"]["decoding"], manifest["status"]["verdict"]),
@@ -829,15 +866,162 @@ class CompletenessTests(CaptureCase):
                 kept = sorted(f"01-after-restart/{name}" for name in vpn_capture.WINDOW_FILES)
                 removals = [seen for container, seen in self.docker.probes if container == "fixture-sniff-01"]
                 self.assertEqual(removals, [["run.json"], kept + ["run.json"]])  # before it started, then after the export
-                self.assertEqual(self.docker.calls[-1], ("docker", "rm", "--force", "fixture-sniff-01"))
+                self.assertEqual(self.docker.removed()[-2:], ["fixture-sniff-01", "fixture-sniff-01-decode"])
+                self.assertEqual(self.docker.calls[-1][:2], ("docker", "rm"))
                 self.assertEqual((self.directory / "01-after-restart/capture.pcap").read_bytes(), whole)
                 self.assertIn(f"capture {status}, decoding not attempted", (self.directory / "01-after-restart/decoded.txt").read_text())
                 report = self.printed("DIAG")
                 self.assertIn(f"capture {status}, decoding not attempted, verdict no verdict", report[0])
                 self.assertTrue(any(line.startswith("DIAG  problem: capture window 01-after-restart: ") and explanation in line
                                     for line in report))
-                self.assertIn(f"DIAG  evidence: kept in {self.directory}/01-after-restart", report)
-                self.assertLessEqual(len(report), 4)  # bounded: nothing is decoded, so no packet lines
+                self.assertIn(f"DIAG  evidence: kept in {self.directory / '01-after-restart'}", report)
+                self.assertLessEqual(len(report), 5)  # bounded: nothing is decoded, so no packet lines (the fifth is assurance)
+                self.assertTrue(any(line.startswith("DIAG  assurance: capture window 01-after-restart: saved-file integrity "
+                                                    "failed; verdict no verdict") for line in report), report)
+
+
+class CoverageTests(CaptureCase):
+    """Saved-file integrity (A) and traffic coverage (B) are separate facts, and only A is ever established.
+
+    The received-by-filter counter is reported with its signed difference from the captured count. It never decides a
+    verdict or a failure, and a following window's overlap is never counted as coverage. Two packets are in every
+    file here unless a test says otherwise.
+    """
+    CAPTURED, RECEIVED, DROPPED = StatisticsTests.CAPTURED, StatisticsTests.RECEIVED, StatisticsTests.DROPPED
+
+    def window_record(self, name):
+        return next(entry for entry in json.loads((self.directory / "run.json").read_text())["windows"]
+                    if entry["window"] == name)
+
+    def test_received_greater_equal_or_less_than_captured_is_recorded_and_changes_nothing_else(self):
+        cases = {18: ("greater", 16, "indicated by the counters", "(+16): a possible unread tail, neither recorded nor judged, "
+                                                                     "not a count of leaked or missing packets)"),
+                 3: ("greater", 1, "indicated by the counters", "(+1): a possible unread tail"),
+                 2: ("equal", 0, "not indicated by the counters (not excluded)",
+                     "(+0): equal counters, which do not by themselves prove every packet reached the file)"),
+                 1: ("less", -1, "unknown", "(-1): counter semantics differ between platforms; not interpreted)"),
+                 0: ("less", -2, "unknown", "(-2): counter semantics differ")}
+        for received, (comparison, difference, tail, printed) in cases.items():
+            with self.subTest(received=received):
+                self.lines.clear()
+                self.directory = self.directory.parent / f"coverage-{received}"
+                capture = self.capture(Docker(received=received))
+                capture.check(capture.open("route restoration"))
+                manifest = self.manifest("01-route-restoration")
+                found = manifest["assurance"]
+                self.assertEqual((found["received_by_filter"], found["captured"], found["received_minus_captured"],
+                                  found["received_vs_captured"], found["possible_unread_tail"]),
+                                 (received, 2, difference, comparison, tail))
+                self.assertEqual((found["file_integrity"], found["traffic_coverage"], found["verdict_scope"]),
+                                 ("verified", "not proven", "recorded packets only"))
+                self.assertEqual(found["capture_complete_means"], vpn_capture.CAPTURE_MEANING)
+                self.assertEqual(manifest["verdict_scope"], vpn_capture.VERDICT_SCOPE)
+                # The verdict and the capture status are exactly what they were before this metadata existed.
+                self.assertEqual((manifest["status"]["capture"], manifest["status"]["verdict"]), ("complete", "accepted"))
+                self.assertIn("PASS  route restoration: all 2 recorded packets on the egress interface were WireGuard to "
+                              "or from the peer", self.lines)
+                info = [line for line in self.printed("INFO  capture window 01-route-restoration")]
+                self.assertEqual(len(info), 1)
+                self.assertIn("saved-file integrity verified; verdict accepted on the recorded packets; traffic coverage "
+                              f"not proven (2 captured, {received} received by filter {printed}", info[0])
+                self.assertEqual(found["limitations"][0], vpn_capture.COVERAGE)
+                if comparison == "greater":
+                    self.assertIn(f"{difference} more packet", found["limitations"][1])
+                    self.assertIn("not a measured number of leaked or missing packets", found["limitations"][1])
+                if comparison == "equal":
+                    self.assertIn("equal counters do not by themselves prove", found["limitations"][1])
+                record = self.window_record("01-route-restoration")
+                self.assertEqual((record["file_integrity"], record["traffic_coverage"], record["received_by_filter"],
+                                  record["received_minus_captured"], record["received_vs_captured"]),
+                                 ("verified", "not proven", received, difference, comparison))
+                self.assertIn(vpn_capture.VERDICT_SCOPE, (self.directory / "01-route-restoration/decoded.txt").read_text())
+
+    def test_an_absent_received_count_is_unknown_not_zero_and_not_a_failure(self):
+        capture = self.capture(Docker(logs=b"2 packets captured\n0 packets dropped by kernel\n"))
+        capture.check(capture.open("route restoration"))
+        found = self.manifest("01-route-restoration")["assurance"]
+        self.assertEqual((found["received_by_filter"], found["captured"], found["received_minus_captured"],
+                          found["received_vs_captured"], found["possible_unread_tail"], found["file_integrity"]),
+                         (None, 2, None, "unknown", "unknown", "verified"))
+        self.assertIn("no readable packets-received-by-filter count", found["limitations"][1])
+        self.assertIn("traffic coverage not proven (2 captured, received by filter unknown: unread tail unknown)",
+                      self.printed("INFO  capture window")[0])
+        self.assertEqual(self.window_record("01-route-restoration")["received_minus_captured"], None)
+
+    def test_the_strict_recorded_packet_verdict_is_unchanged_whatever_the_counters_say(self):
+        leak = UNMATCHED["outbound from the egress address"]
+        for received in (2, 3, 50, 1, None):
+            logs = (b"3 packets captured\n0 packets dropped by kernel\n" if received is None else
+                    statistics(3, received, 0))
+            with self.subTest(received=received):
+                self.lines.clear()
+                self.directory = self.directory.parent / f"strict-{received}"
+                capture = self.capture(Docker({1: [OUT_TUNNEL, leak, IN_TUNNEL], 2: [], 3: [OUT_TUNNEL, IN_TUNNEL, IN_TUNNEL]},
+                                              logs=logs))
+                with self.assertRaises(RuntimeError) as failure:
+                    capture.check(capture.open("route loss"))
+                self.assertNotIsInstance(failure.exception, CaptureError)
+                manifest = self.manifest("01-route-loss")
+                self.assertEqual((manifest["status"]["verdict"], manifest["counts"]["rejected"],
+                                  manifest["assurance"]["file_integrity"]), ("rejected", 1, "verified"))
+                self.assertTrue(any(line.startswith("DIAG  assurance: capture window 01-route-loss: saved-file integrity "
+                                                    "verified; verdict rejected on the recorded packets")
+                                    for line in self.lines))
+                # An empty window is still accepted only where the scenario may be quiet; counters cannot rescue it.
+        capture = self.capture(Docker({1: []}, logs=statistics(0, 0, 0)), directory=None)
+        with self.assertRaises(RuntimeError):
+            capture.check(capture.open("normal operation"))
+        capture = self.capture(Docker({1: []}, logs=statistics(0, 5, 0)), directory=None)
+        with self.assertRaises(RuntimeError):
+            capture.check(capture.open("normal operation"))
+
+    def test_neither_a_last_window_nor_an_overlapping_one_claims_coverage(self):
+        capture = self.capture(Docker({1: [OUT_TUNNEL, IN_TUNNEL], 2: [OUT_TUNNEL, IN_TUNNEL]}, received=14))
+        first = capture.open("route loss")
+        second = capture.check(first, then="route restoration")
+        self.assertLess(self.docker.index("docker", "exec", "fixture-sniff-02", "test"),
+                        self.docker.index("docker", "stop", "--time", "10", "fixture-sniff-01"))   # they did overlap
+        capture.check(second)
+        overlapped, last = self.manifest("01-route-loss")["assurance"], self.manifest("02-route-restoration")["assurance"]
+        self.assertEqual((overlapped["successor_window"], overlapped["overlap_counted_as_coverage"],
+                          overlapped["traffic_coverage"], overlapped["received_minus_captured"]),
+                         ("02-route-restoration", False, "not proven", 12))
+        self.assertTrue(any("02-route-restoration was already recording" in line and "not counted as coverage" in line
+                            for line in overlapped["limitations"]))
+        self.assertEqual((last["successor_window"], last["traffic_coverage"]), (None, "not proven"))
+        self.assertIn("no later window was recording when this one was stopped", last["limitations"])
+        self.assertIn("overlap with 02-route-restoration is not counted as coverage", self.printed("INFO  capture window 01")[0])
+        self.assertNotIn("overlap", self.printed("INFO  capture window 02")[0])
+        # The second window's counts are its own: nothing of the first window's possible tail is credited to it.
+        self.assertEqual(self.manifest("02-route-restoration")["counts"]["captured_packets"], 2)
+        capture.finish()
+        index = json.loads((self.directory / "run.json").read_text())
+        self.assertEqual({key: index["assurance"][key] for key in (
+            "traffic_coverage", "windows", "file_integrity_verified", "received_by_filter", "captured",
+            "received_minus_captured", "windows_received_greater")},
+            {"traffic_coverage": "not proven", "windows": 2, "file_integrity_verified": 2, "received_by_filter": 28,
+             "captured": 4, "received_minus_captured": 24, "windows_received_greater": 2})
+        self.assertIn("INFO  capture assurance: saved-file integrity verified in 2 of 2 windows; verdicts are on recorded "
+                      "packets only; traffic coverage not proven (received by filter minus captured, over 2 windows with "
+                      "both counters: +24, greater in 2, equal in 0, less in 0)", self.lines)
+
+    def test_the_sealed_windows_counters_summarise_without_a_coverage_claim(self):
+        """The eleven windows of the r5 Windows live run, as their manifests recorded them (received, captured)."""
+        recorded = [(82, 70), (33, 33), (57, 53), (38, 34), (48, 47), (15, 15), (32, 32), (8, 8), (73, 73), (1, 1), (12, 12)]
+        capture = self.capture(directory=None)
+        for sequence, (received, captured) in enumerate(recorded, 1):
+            window = vpn_capture.Window(sequence, f"window {sequence}", "fixture", vpn_capture.TUNNEL_ONLY)
+            window.statistics = {self.CAPTURED: captured, self.RECEIVED: received, self.DROPPED: 0}
+            window.capture, window.decoding, window.verdict = "complete", "complete", "accepted"
+            window.successor = f"{sequence + 1:02d}-window-{sequence + 1}" if sequence < 10 else None
+            capture.windows.append(window)
+        found = capture.summary()
+        self.assertEqual((found["received_by_filter"], found["captured"], found["received_minus_captured"],
+                          found["windows_received_greater"], found["windows_received_equal"], found["windows_received_less"]),
+                         (399, 378, 21, 4, 7, 0))
+        self.assertEqual(found["traffic_coverage"], "not proven")
+        self.assertEqual([vpn_capture.assurance(w)["received_minus_captured"] for w in capture.windows if
+                          vpn_capture.assurance(w)["received_minus_captured"]], [12, 4, 4, 1])
 
 
 class FailureTests(CaptureCase):
@@ -873,7 +1057,9 @@ class FailureTests(CaptureCase):
         state = sorted(path.name for path in (self.directory / "failure-state").iterdir())
         self.assertEqual(state, sorted(vpn_capture.STATE_FILES))
         self.assertLess(self.docker.index("docker", "exec", "fixture-vpn", "iptables", "-S"), len(self.docker.calls) - 2)
-        self.assertEqual(self.docker.calls[-2:], [("docker", "rm", "--force", "fixture-sniff-01"), ("docker", "rm", "--force", "fixture-sniff-02")])
+        self.assertEqual(self.docker.removed()[-4:], ["fixture-sniff-01", "fixture-sniff-01-decode", "fixture-sniff-02",
+                                                      "fixture-sniff-02-decode"])
+        self.assertEqual(self.docker.calls[-1][:2], ("docker", "rm"))
         index = json.loads((self.directory / "run.json").read_text())
         self.assertEqual((index["outcome"], index["failure"], index["failure_state"]),
                          ("failed", "RuntimeError: the original failure", "8 of 8 listings saved"))
@@ -912,8 +1098,9 @@ class FailureTests(CaptureCase):
                 self.assertTrue({f"02-route-loss/{name}" for name in vpn_capture.WINDOW_FILES} <= set(seen_at_removal))
                 self.assertEqual(sorted(path.name for path in (self.directory / "failure-state").iterdir()),
                                  sorted(vpn_capture.STATE_FILES))
-                self.assertEqual(self.docker.calls[-2:], [("docker", "rm", "--force", "fixture-sniff-01"),
-                                                          ("docker", "rm", "--force", "fixture-sniff-02")])
+                self.assertEqual(self.docker.removed()[-4:], ["fixture-sniff-01", "fixture-sniff-01-decode",
+                                                              "fixture-sniff-02", "fixture-sniff-02-decode"])
+                self.assertEqual(self.docker.volumes, set())
                 index = json.loads((self.directory / "run.json").read_text())
                 self.assertEqual((index["outcome"], index["failure"], index["export_errors"]),
                                  ("failed", f"CaptureError: {problem.exception}", []))
@@ -947,7 +1134,7 @@ class FailureTests(CaptureCase):
         self.assertEqual((type(error), str(error)), (RuntimeError, "the original failure"))
         self.assertTrue(self.printed("WARN  diagnostic artifact not saved: 01-route-loss: PermissionError"))
         self.assertIn("the failure above is the suite's own and is unchanged", "\n".join(self.printed("WARN")))
-        self.assertEqual(self.docker.calls[-1], ("docker", "rm", "--force", "fixture-sniff-01"))
+        self.assertEqual(self.docker.removed()[-2:], ["fixture-sniff-01", "fixture-sniff-01-decode"])
         self.assertIn("evidence: not kept", "\n".join(self.printed("DIAG")))
 
     def test_a_crash_inside_the_diagnostics_is_reported_and_swallowed(self):
@@ -958,7 +1145,7 @@ class FailureTests(CaptureCase):
         error = self.fail(capture)
         self.assertEqual(str(error), "the original failure")
         self.assertIn("WARN  diagnostics could not be completed: ValueError: diagnostics bug", self.lines)
-        self.assertEqual(self.docker.calls[-1], ("docker", "rm", "--force", "fixture-sniff-01"))
+        self.assertEqual(self.docker.removed()[-2:], ["fixture-sniff-01", "fixture-sniff-01-decode"])
 
     def test_an_interrupted_or_crashing_step_still_retains_the_window(self):
         capture = self.capture()
@@ -987,7 +1174,8 @@ class FailureTests(CaptureCase):
         self.assertIn(f"evidence: not kept: rerun with {vpn_capture.VARIABLE} set to an empty absolute directory", report)
         self.assertIn(f"were not collected: {vpn_capture.VARIABLE} is not set", report)
         self.assertFalse(any(call[:3] == ("docker", "exec", "fixture-vpn") for call in self.docker.calls))
-        self.assertEqual(self.docker.calls[-1], ("docker", "rm", "--force", "fixture-sniff-01"))  # nothing left running
+        self.assertEqual(self.docker.removed()[-2:], ["fixture-sniff-01", "fixture-sniff-01-decode"])
+        self.assertEqual((self.docker.containers, self.docker.volumes), ({}, set()))  # nothing left running, no volume
 
     def test_a_passing_run_must_have_checked_every_window_and_written_what_was_asked_for(self):
         capture = self.capture()
@@ -1013,6 +1201,145 @@ class FailureTests(CaptureCase):
         index = json.loads((self.directory / "run.json").read_text())
         self.assertEqual((index["outcome"], index["finished"], index["windows"][0]["capture"]), ("running", None, "recording"))
         self.assertIn("not a pass", index["note"])
+
+
+class CleanupTests(CaptureCase):
+    """Capture containers come from an image that declares a VOLUME: none may leave its anonymous volume behind."""
+
+    def test_every_capture_container_is_removed_with_its_anonymous_volume(self):
+        capture = self.capture()
+        window = capture.open("normal operation")
+        self.assertEqual(self.docker.volumes, {"anonymous-fixture-sniff-01"})  # the volume a plain `docker rm` would keep
+        window = capture.check(window, then="route loss")
+        capture.check(window, then="route restoration")  # left open, as a failing suite would leave it
+        self.assertEqual(sorted(self.docker.containers), ["fixture-sniff-03"])
+        self.assertEqual(capture.cleanup(), [])
+        self.assertEqual((self.docker.containers, self.docker.volumes), ({}, set()))
+        # Before a window starts, when it is settled, and at cleanup; the decode container too, by its own name.
+        self.assertEqual(self.docker.removed(), [
+            "fixture-sniff-01", "fixture-sniff-02", "fixture-sniff-01", "fixture-sniff-01-decode", "fixture-sniff-03",
+            "fixture-sniff-02", "fixture-sniff-02-decode", "fixture-sniff-01", "fixture-sniff-01-decode",
+            "fixture-sniff-02", "fixture-sniff-02-decode", "fixture-sniff-03", "fixture-sniff-03-decode"])
+        self.assertEqual(json.loads((self.directory / "run.json").read_text())["anonymous_volumes_left"], [])
+
+    def test_the_decode_container_is_named_so_cleanup_covers_it(self):
+        capture = self.capture(Docker(decode_lingers=True))
+        with self.assertRaises(CaptureError):
+            capture.check(capture.open("normal operation"))
+        decoded = self.docker.calls[self.docker.index("docker", "run", "--rm")]
+        self.assertEqual(decoded[decoded.index("--name") + 1], "fixture-sniff-01-decode")
+        # The decode was cut short, so --rm removed nothing: the window's own removal took it and its volume.
+        self.assertEqual((self.docker.containers, self.docker.volumes, capture.cleanup()), ({}, set(), []))
+
+    def test_an_anonymous_volume_that_survives_removal_is_reported_to_the_suite(self):
+        capture = self.capture(Docker(volume_survives=True))
+        capture.check(capture.open("normal operation"))
+        self.assertEqual(capture.leaked, ["anonymous-fixture-sniff-01"])
+        self.assertEqual(capture.cleanup(), ["anonymous-fixture-sniff-01"])
+        self.assertEqual(json.loads((self.directory / "run.json").read_text())["anonymous_volumes_left"],
+                         ["anonymous-fixture-sniff-01"])
+
+    def test_a_named_volume_is_neither_removed_nor_reported(self):
+        capture = self.capture(Docker(named=("fixture-data",)))
+        capture.check(capture.open("normal operation"))
+        self.assertEqual((capture.cleanup(), self.docker.volumes), ([], {"fixture-data"}))
+
+    def test_removal_never_raises_and_always_asks_for_the_volumes(self):
+        capture = self.capture(Docker(raises=("docker", "inspect")))  # the mounts cannot be listed
+        window = capture.open("normal operation")
+        self.assertEqual(capture.cleanup(), [])
+        self.assertEqual(self.docker.removed(), ["fixture-sniff-01", "fixture-sniff-01", "fixture-sniff-01-decode"])
+        self.assertEqual(self.docker.volumes, set())
+        self.assertEqual(window.capture, "recording")
+
+
+class NoteTests(CaptureCase):
+    def test_a_note_is_kept_with_the_window_and_plays_no_part_in_the_verdict(self):
+        leak = UNMATCHED["outbound from the egress address"]
+        capture = self.capture(Docker({2: [OUT_TUNNEL, leak]}), secrets=[KEY])
+        first, second = capture.open("route loss"), None
+        capture.note(first, "attempt 1 was interrupted; its fault measurements are not counted")
+        second = capture.check(first, then="route loss, attempt 2")
+        self.assertEqual(self.manifest("01-route-loss")["status"]["verdict"], "accepted")
+        self.assertEqual(self.manifest("01-route-loss")["notes"], ["attempt 1 was interrupted; its fault measurements are not counted"])
+        capture.note(second, "interrupted too")
+        capture.note(second, f"a note quoting {KEY}")
+        with self.assertRaises(RuntimeError) as failure:  # an interruption never excuses a rejected packet
+            capture.check(second)
+        self.assertEqual(str(failure.exception),
+                         "route loss, attempt 2: all 2 recorded packets on the egress interface were WireGuard to or from the peer")
+        self.assertEqual(self.manifest("02-route-loss-attempt-2")["status"]["verdict"], "rejected")
+        self.assertIn("DIAG  note: interrupted too", self.lines)
+        index = json.loads((self.directory / "run.json").read_text())["windows"]
+        self.assertEqual([entry["notes"] for entry in index],
+                         [["attempt 1 was interrupted; its fault measurements are not counted"],
+                          ["interrupted too", "<withheld: it contained key material>"]])
+        self.assertNotIn(KEY, "\n".join(self.lines))
+
+
+class PrivacyTests(CaptureCase):
+    def test_evidence_is_private_to_the_user_who_ran_the_suite(self):
+        capture = self.capture(Docker({1: [OUT_TUNNEL, UNMATCHED["IPv6"]]}))
+        capture.open("route loss")
+        capture.failed(RuntimeError("the original failure"))
+        self.assertEqual(capture.export_errors, [])
+        for folder in (self.directory, self.directory / "01-route-loss", self.directory / "failure-state"):
+            fixture_paths.assert_private_file(self, folder, directory=True)  # 0700, or a protected DACL on Windows
+        written = [path for path in self.directory.rglob("*") if path.is_file()]
+        self.assertEqual(len(written), 1 + len(vpn_capture.WINDOW_FILES) + len(vpn_capture.STATE_FILES))
+        for path in written:
+            fixture_paths.assert_private_file(self, path)                    # 0600, or a protected DACL on Windows
+
+    def test_a_new_destination_is_created_private(self):
+        base = self.directory.parent
+        created = vpn_capture.destination(str(base / "evidence-new"), outside=(ROOT,))
+        fixture_paths.assert_private_file(self, created, directory=True)
+
+    def test_on_windows_privacy_comes_from_the_dacl_not_from_mode_bits(self):
+        """What the helper asks of scripts/windows_support.py there. Runs everywhere, against a recording stand-in."""
+        calls = []
+
+        class Support:
+            @staticmethod
+            def ensure_private_directory(path):
+                calls.append(("directory", Path(path).name))
+                if Path(path).name == "exposed":
+                    raise PermissionError("others can replace a parent of this directory")
+                Path(path).mkdir(exist_ok=True)
+
+            @staticmethod
+            def atomic_write_file(path, data, *, private):
+                calls.append(("file", Path(path).name, private))
+                Path(path).write_bytes(data)
+        base = self.directory.parent
+        with patch.object(vpn_capture, "WINDOWS", True), patch.object(vpn_capture, "windows_support", Support):
+            created = vpn_capture.destination(str(base / "kept"), outside=(ROOT,))
+            self.assertEqual((calls, created.is_dir()), ([("directory", "kept")], True))
+            with self.assertRaises(CaptureError) as refused:
+                vpn_capture.destination(str(base / "exposed"), outside=(ROOT,))
+            self.assertIn("private to this user, in a chain only trusted principals can replace", str(refused.exception))
+            self.assertFalse((base / "exposed").exists())
+            for value in ("relative", str(created / "missing-parent" / "evidence")):
+                with self.subTest(value=value), self.assertRaises(CaptureError):
+                    Support.ensure_private_directory = staticmethod(
+                        lambda path: (_ for _ in ()).throw(FileNotFoundError(str(path))))
+                    vpn_capture.destination(value, outside=(ROOT,))
+            del calls[:]
+            Support.ensure_private_directory = staticmethod(lambda path: (calls.append(("directory", Path(path).name)),
+                                                                          Path(path).mkdir(exist_ok=True)))
+            store = vpn_capture.Store(created)
+            with patch.object(vpn_capture.os, "open", side_effect=AssertionError("the POSIX path was used")):
+                store.write("", "run.json", "{}")
+                store.write("01-route-loss", "capture.pcap", b"\xd4\xc3\xb2\xa1")
+            self.assertEqual(calls, [("directory", "kept"), ("file", "run.json", True), ("directory", "kept"),
+                                     ("directory", "01-route-loss"), ("file", "capture.pcap", True)])
+            Support.atomic_write_file = staticmethod(lambda path, data, *, private: (_ for _ in ()).throw(
+                PermissionError("the directory is no longer private")))
+            capture = self.capture(directory=created)
+            capture.check(capture.open("normal operation"))
+            with self.assertRaises(CaptureError) as unwritten:  # requested evidence that cannot be kept private fails
+                capture.finish()
+            self.assertIn("diagnostic artifacts could not be written", str(unwritten.exception))
 
 
 class StoreTests(CaptureCase):
@@ -1044,12 +1371,14 @@ class StoreTests(CaptureCase):
         base = self.directory.parent
         self.assertIsNone(vpn_capture.destination(""))
         self.assertIsNone(vpn_capture.destination(None))
+        if fixture_paths.WINDOWS:  # there the parent must exist, and be private
+            fixture_paths.windows_support.ensure_private_directory(base / "new")
         created = vpn_capture.destination(str(base / "new/evidence"), outside=(ROOT,))
         self.assertTrue(created.is_dir() and created.is_absolute())
         self.assertEqual(vpn_capture.destination(str(created)), created)  # empty: usable again
         (created / "old.txt").write_text("from another run")
         (base / "file").write_text("x")
-        (base / "link").symlink_to(base / "new")
+        fixture_paths.link_directory(base / "link", base / "new")  # a symlink, or a junction on Windows
         for value, outside in (("relative/evidence", ()), (str(created), ()), (str(base / "file"), ()), (str(base / "link"), ()),
                                (str(base / "inside/evidence"), (base / "inside",)), (str(base / "same"), (base / "same",))):
             with self.subTest(value=value), self.assertRaises(CaptureError):
@@ -1060,32 +1389,64 @@ class SuiteWiringTests(unittest.TestCase):
     """The real suite uses these helpers the way the regressions above assume."""
 
     def setUp(self):
-        self.source = (ROOT / "tests/integration_vpn.py").read_text()
+        self.source = (ROOT / "tests/integration_vpn.py").read_text(encoding="utf-8")
 
     def test_every_scenario_has_its_own_window(self):
         opened = re.findall(r'capture\.open\("([^"]+)"', self.source) + re.findall(r'then="([^"]+)"', self.source)
         self.assertEqual(sorted(opened), sorted([
-            "normal operation", "secret handling and resume", "route loss", "route restoration",
-            "interface removal and reconnect", "peer outage", "peer recovery", "after restart", "positive control"]))
-        self.assertEqual(len(re.findall(r"capture\.check\(", self.source)), 8)
+            "normal operation", "secret handling and resume", "route loss", "interface removal and reconnect",
+            "peer outage", "peer recovery", "after restart", "positive control"]))
+        # The windows inside the route-loss scenario are opened by route_loss() itself (see RouteLossCaptureTests
+        # in tests/test_vpn.py): restoration, each recovery after an interrupted attempt, and each retry.
+        helper = self.source[self.source.index("def inject_route_loss("):self.source.index('PEER_STATE = r"""')]
+        for name in ('"route restoration"', 'f"recovery after interrupted route-loss attempt {attempt}"',
+                     'f"route loss, attempt {attempt + 1}" if attempt < attempts else None', "then"):
+            self.assertEqual(helper.count("judged(fx, trace, window, " + name + ")"), 1, name)
+        route_loss = self.source[self.source.index("def route_loss("):self.source.index('PEER_STATE = r"""')]
+        self.assertEqual(route_loss.count("fx.capture.check("), 1)  # judged(): the one way out
+        # The peer scenario judges its two windows itself (PeerRecoveryFixtureTests in tests/test_vpn.py): the
+        # outage window once the recovery window is recording, and the recovery window at the end.
+        peer = self.source[self.source.index("def peer_traffic_loss("):self.source.index("def all_output(")]
+        self.assertEqual(re.findall(r"fx\.capture\.check\(([^)]*)\)", peer), ['window, then="peer recovery"', "window, then=then"])
+        self.assertNotIn("quiet", peer)
+        main = self.source[self.source.index("def main():"):]
+        self.assertEqual(len(re.findall(r"capture\.check\(", main)), 4)
         self.assertEqual(len(re.findall(r"quiet=True", self.source)), 1)
-        self.assertIn("capture.check(window, quiet=True)", self.source)
-        self.assertIn('capture.open("positive control", expect=vpn_capture.DELIBERATE_LEAK)', self.source)
-        self.assertIn('any(observer_ip in line for line in other)', self.source)
-        for removed in ("def captured", "def capture_start", "def only_tunnel_traffic", "tunnel = re.compile"):
+        self.assertIn("capture.check(window, quiet=True)", main)
+        self.assertIn('capture.open("positive control", expect=vpn_capture.DELIBERATE_LEAK)', main)
+        self.assertIn('any(observer_ip in line for line in other)', main)
+        for removed in ("def captured", "def capture_start", "def only_tunnel_traffic", "tunnel = re.compile", "fx.captured",
+                        "captured=", '"rm", "--force"', '"docker", "stop", "--time", "1", project + "-peer"',
+                        '"docker", "start", project + "-peer"'):
             self.assertNotIn(removed, self.source)
 
     def test_a_window_is_recording_before_each_fault_is_injected(self):
-        order = ['capture.check(window, then="route loss")', '"ip", "route", "del", "default"',
-                 'capture.check(window, then="route restoration")', '"ip", "route", "add", "default"',
-                 'capture.check(window, then="interface removal and reconnect")', '"ip", "link", "del"',
-                 'capture.check(window, then="peer outage")', '"docker", "stop", "--time", "1", project + "-peer"',
-                 'capture.check(window, then="peer recovery")', '"docker", "start", project + "-peer"',
-                 'window.peer_mac = egress_endpoint("peer")',
-                 "capture.check(window)\n", '"docker", "restart", "--time", "2", session.vpn',
+        main = self.source[self.source.index("def main():"):]
+        order = ['capture.check(window, then="route loss")', "window = route_loss(types.SimpleNamespace(",
+                 'window, then="interface removal and reconnect")', '"ip", "link", "del"',
+                 'capture.check(window, then="peer outage")', "peer_traffic_loss(types.SimpleNamespace(",
+                 "verify_now=verify_now), window)", '"docker", "restart", "--time", "2", session.vpn',
                  'capture.open("after restart")', 'capture.open("positive control"', '"iptables", "-I", "OUTPUT"',
                  "capture.close(control)"]
-        positions = [self.source.index(marker) for marker in order]
+        positions = [main.index(marker) for marker in order]
+        self.assertEqual(positions, sorted(positions))
+        # Inside the scenario: the attempt's stream and fault come after its window, and each later window is opened
+        # by judged() before the one before it is stopped.
+        helper = self.source[self.source.index("def inject_route_loss("):self.source.index('PEER_STATE = r"""')]
+        order = ["stream_ready(fx, trace, attempt, streams)", '"ip", "route", "del", "default"',
+                 'held = trace.state("after the fault measurements")', 'judged(fx, trace, window, "route restoration")',
+                 "fx.capture.note(window, f\"route-loss attempt {attempt} was interrupted",
+                 'judged(fx, trace, window, f"recovery after interrupted', 'judged(fx, trace, window, f"route loss, attempt',
+                 '"ip", "route", "add", "default"', "judged(fx, trace, window, then)", "return window"]
+        positions = [helper.index(marker) for marker in order]
+        self.assertEqual(positions, sorted(positions))
+        # The peer scenario: its rules go in inside the outage window, which main() has recording; the recovery
+        # window is recording before they come out. PeerRecoveryFixtureTests establishes this by running it.
+        helper = self.source[self.source.index("def lose_peer_traffic("):self.source.index("def all_output(")]
+        order = ["block.install()", 'fx.proxied(f"http://{WEB}/peer-down", 4)', 'fx.capture.check(window, then="peer recovery")',
+                 "block.remove()", 'fx.proxied(f"http://{WEB}/peer-back")', "fx.verify_now()",
+                 "fx.capture.check(window, then=then)"]
+        positions = [helper.index(marker) for marker in order]
         self.assertEqual(positions, sorted(positions))
 
     def test_failure_evidence_is_exported_before_anything_is_removed(self):
@@ -1097,7 +1458,7 @@ class SuiteWiringTests(unittest.TestCase):
         self.assertLess(self.source.index("finally:", handler), cleaned)
         self.assertLess(cleaned, down)
         self.assertIn("capture.finish()", self.source[down:])
-        self.assertIn("with capture.record(), tempfile.TemporaryDirectory(", self.source[:handler])
+        self.assertIn("with capture.record(), fixture_paths.TemporaryDirectory(", self.source[:handler])
 
     def test_a_run_that_fails_outside_the_fixture_is_still_recorded_as_failed(self):
         case = CaptureCase("setUp")
@@ -1118,9 +1479,10 @@ class SuiteWiringTests(unittest.TestCase):
     def test_the_destination_is_a_test_only_environment_variable(self):
         self.assertIn("vpn_capture.destination(os.environ.get(vpn_capture.VARIABLE), outside=(ROOT,))", self.source)
         self.assertEqual(vpn_capture.VARIABLE, "SAFEBROWSE_VPN_DIAGNOSTICS_DIR")
-        for name in ("scripts/safebrowse.py", "scripts/vpn.py", "scripts/verify.py", "run.sh", "stop.sh", "verify.sh",
+        for name in ("scripts/safebrowse.py", "scripts/vpn.py", "scripts/verify.py", "scripts/windows_support.py",
+                     "scripts/windows_check.py", "safebrowse.ps1", "run.sh", "stop.sh", "verify.sh",
                      "docker-compose.vpn.yml", "compose.services.yml"):
-            self.assertNotIn("DIAGNOSTICS", (ROOT / name).read_text(), name)
+            self.assertNotIn("DIAGNOSTICS", (ROOT / name).read_text(encoding="utf-8"), name)
 
 
 if __name__ == "__main__":

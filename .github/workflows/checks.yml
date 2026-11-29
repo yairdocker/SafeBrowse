@@ -26,6 +26,34 @@ jobs:
         run: |
           docker compose -f docker-compose.yml config --quiet
           docker compose -f docker-compose.vpn.yml config --quiet
+  # The same offline suite on native Windows Python: DACL storage, junction and hard-link refusals, the Windows
+  # host checks, safebrowse.ps1 and the real command line without Docker. Hosted Windows runners provide no
+  # Docker Desktop and no Linux containers, so this job is NOT Docker Desktop validation; the container
+  # suites run on Linux below and, for Windows, by hand (WINDOWS_WORK.md records that evidence).
+  windows-offline:
+    runs-on: windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12', '3.14']
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Offline failure-path regressions (native Windows)
+        shell: pwsh
+        run: |
+          & .github/scripts/windows-offline.ps1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Readiness report (diagnostic only; hosted Windows)
+        if: always()
+        shell: pwsh
+        run: |
+          python scripts/windows_check.py
+          exit 0
   integration:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -53,14 +81,9 @@ jobs:
         env:
           SAFEBROWSE_VPN_DIAGNOSTICS_DIR: ${{ runner.temp }}/safebrowse-vpn-diagnostics
         run: python3 tests/integration_vpn.py
-      # Fails if the runner departs from the Linux baseline (for example a relaxed
-      # user-namespace restriction), so green suites are not mistaken for baseline evidence.
-      - name: Host matches the documented Linux baseline
-        if: always()
-        run: python3 tests/host_baseline.py --require-linux-baseline
-      # The VPN suite's capture evidence, kept whether the job passed or failed. Uploading it changes no
-      # step's result. If the suite wrote no record of a run, the artifact says so: an artifact without
-      # captures is never a passing capture.
+      # The VPN suite's capture evidence, kept whether the suites passed or failed. Neither step changes
+      # another step's result, and a failed suite still fails the job. If the suite wrote no record of a
+      # run, the artifact says so: an artifact without captures is never a passing capture.
       - name: Note when the VPN suite left no capture record
         if: always()
         env:
@@ -79,3 +102,9 @@ jobs:
           path: ${{ runner.temp }}/safebrowse-vpn-diagnostics
           if-no-files-found: error
           retention-days: 7
+      # Fails if the runner departs from the Linux baseline (for example a relaxed
+      # user-namespace restriction), so green suites are not mistaken for baseline evidence.
+      # It stays the job's last step and always runs, whatever the steps before it did.
+      - name: Host matches the documented Linux baseline
+        if: always()
+        run: python3 tests/host_baseline.py --require-linux-baseline

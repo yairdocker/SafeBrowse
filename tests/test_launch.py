@@ -24,6 +24,8 @@ from unittest.mock import patch
 import warnings
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path[:0] = [str(ROOT / 'tests')]
+import fixture_paths  # noqa: E402  private fixture roots on Windows; plain temporary directories elsewhere
 
 
 def module(name):
@@ -35,6 +37,9 @@ def module(name):
 
 open_url = module('open_url')
 safebrowse = module('safebrowse')
+ws = safebrowse.windows_support
+WINDOWS = sys.platform == 'win32'
+said = fixture_paths.said
 CREDENTIALS = 'SANDBOX_USER=test\nSANDBOX_PASSWORD=test-password\n'
 COMPOSE = ['docker', 'compose']
 DOWN = COMPOSE + ['down', '--volumes', '--remove-orphans']
@@ -87,16 +92,396 @@ class URLTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(argparse.ArgumentTypeError):
                 open_url.validate_url(value)
 
+    # Where these tests say Docker is: a Windows path with spaces that exists nowhere. open_url starts
+    # whatever windows_support.host_executable("docker") returns, so the tests fix that one answer and
+    # depend on nothing of this host: not its PATH, a Docker installation or an earlier lookup.
+    DOCKER = r'C:\Test tools\Docker\docker.exe'
+
+    @contextlib.contextmanager
+    def docker_cli(self):
+        """open_url's Docker lookup answered with DOCKER and its subprocess.run recorded: nothing is looked up or started."""
+        with patch.object(open_url.windows_support, 'host_executable', return_value=self.DOCKER) as resolver, \
+                patch.object(open_url.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)) as run:
+            yield resolver, run
+
     def test_shell_metacharacters_remain_one_argument(self):
         url = 'https://example.com/?x=$(id);&quote="hello"&backtick=`id`'
         self.assertEqual(open_url.validate_url(url), url)
-        with patch.object(open_url.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)) as run:
+        # Not what any host would resolve by itself: absolute, on a drive, with spaces, and not the bare name.
+        self.assertRegex(self.DOCKER, r'^[A-Z]:\\(?=.* ).+\\docker\.exe$')
+        with self.docker_cli() as (resolver, run):
             self.assertEqual(open_url.open_url(url), 0)
+        resolver.assert_called_once_with('docker')
+        self.assertEqual(run.call_count, 1)
         args = run.call_args.args[0]
+        self.assertEqual(args[0], self.DOCKER)   # the resolved path, spaces and all, as one argv entry
         self.assertEqual(args[-1], url)
+        self.assertEqual([index for index, argument in enumerate(args) if url in argument], [len(args) - 1])
+        for literal in ('$(id)', ';', '&', '"hello"', '`id`'):
+            self.assertIn(literal, args[-1])       # as typed: nothing was quoted, escaped or expanded
+        self.assertEqual(args, [self.DOCKER, 'exec', '-i', '--user', '1000:1000', 'safebrowse', 'python3', '-c',
+                                open_url.OPEN_PROBE, url])
         self.assertNotIn(url, open_url.OPEN_PROBE)
         self.assertNotIn('shell', run.call_args.kwargs)
         self.assertEqual(args[args.index('--user') + 1], '1000:1000')
+
+    def test_the_url_test_does_not_depend_on_this_hosts_docker_lookup(self):
+        # The lookup beneath host_executable is made to fail if anything reaches it: once as a host with
+        # no docker.exe in any absolute PATH directory would fail, once with an error nothing catches.
+        # The test above must pass all the same, and must leave the real lookup as it found it.
+        support = open_url.windows_support
+        function, lookup, remembered = support.host_executable, support.HOST_EXECUTABLES, dict(support.HOST_EXECUTABLES.found)
+        failures = (support.ExecutableNotFoundError('docker.exe was not found in any absolute directory on PATH.'),
+                    AssertionError("this host's executable lookup was consulted"))
+        for failure in failures:
+            consulted = []
+
+            class Unavailable:
+                found = {}
+
+                def resolve(self, name):
+                    consulted.append(name)
+                    raise failure
+            with self.subTest(lookup=type(failure).__name__), patch.object(support, 'HOST_EXECUTABLES', Unavailable()):
+                with self.assertRaises(type(failure)):   # control: the real function does reach the lookup
+                    support.host_executable('docker')
+                self.assertEqual(consulted, ['docker'])
+                result = unittest.TestResult()
+                URLTests('test_shell_metacharacters_remain_one_argument').run(result)
+                self.assertEqual((result.testsRun, result.errors, result.failures, result.skipped), (1, [], [], []))
+                self.assertEqual(consulted, ['docker'], 'the URL test consulted the host lookup')
+        self.assertIs(support.host_executable, function)
+        self.assertIs(support.HOST_EXECUTABLES, lookup)
+        self.assertEqual(support.HOST_EXECUTABLES.found, remembered)
+
+
+class BrowserContainer:
+    """What open_url.OPEN_PROBE sees inside the browser container: /proc, the profile lock and `firefox`.
+
+    The probe's own source runs unchanged; only its imports and `open` are answered from here.
+    `processes` maps a PID to (argv, owning uid, environment); `locks` maps a lock path to its symlink target.
+    """
+
+    def __init__(self, processes, locks=None, firefox_exit=0):
+        self.processes, self.locks, self.firefox_exit, self.runs = processes, dict(locks or {}), firefox_exit, []
+
+    def probe(self, url='about:blank'):
+        import builtins
+        import fnmatch
+        import posixpath
+        import types
+        files = {}
+        for pid, (argv, _, environ) in self.processes.items():
+            files[f'/proc/{pid}/cmdline'] = b'\0'.join(a.encode() for a in argv) + b'\0'
+            files[f'/proc/{pid}/environ'] = b'\0'.join(f'{k}={v}'.encode() for k, v in environ.items()) + b'\0'
+
+        def glob(pattern):
+            return sorted(p for p in [*files, *self.locks] if fnmatch.fnmatchcase(p, pattern))
+
+        def read(path, mode='r'):
+            if path not in files:
+                raise FileNotFoundError(path)
+            return io.BytesIO(files[path])
+
+        def owner(path):
+            pid = int(path.split('/')[2])
+            if pid not in self.processes:
+                raise FileNotFoundError(path)
+            return types.SimpleNamespace(st_uid=self.processes[pid][1])
+
+        def readlink(path):
+            if path not in self.locks:
+                raise FileNotFoundError(path)
+            return self.locks[path]
+
+        def run(args, **options):
+            self.runs.append((args, options))
+            return subprocess.CompletedProcess(args, self.firefox_exit)
+        fakes = {'glob': types.SimpleNamespace(glob=glob),
+                 'os': types.SimpleNamespace(path=posixpath, stat=owner, getuid=lambda: 1000, readlink=readlink,
+                                             environ={'PATH': '/usr/bin:/bin', 'PASSWORD': 'container-secret'}),
+                 'subprocess': types.SimpleNamespace(run=run, DEVNULL=subprocess.DEVNULL),
+                 'sys': types.SimpleNamespace(argv=['-c', url], exit=sys.exit)}
+
+        def importer(name, *args, **kwargs):
+            return fakes[name] if name in fakes else builtins.__import__(name, *args, **kwargs)
+        scope = {'__builtins__': dict(vars(builtins), __import__=importer, open=read)}
+        try:
+            exec(compile(open_url.OPEN_PROBE, 'OPEN_PROBE', 'exec'), scope)
+        except SystemExit as stopped:
+            return stopped.code
+        raise AssertionError('the probe ended without an exit status')
+
+
+class OpenProbeTests(unittest.TestCase):
+    """The in-container half of open_url: which Firefox it sends a tab to, and when it refuses."""
+    FIREFOX = ['/usr/lib/firefox/firefox', 'about:blank']
+    DESKTOP = {'DISPLAY': ':0', 'WAYLAND_DISPLAY': 'wayland-1', 'XDG_RUNTIME_DIR': '/config/.XDG', 'HOME': '/config',
+               'MOZ_APP_LAUNCHER': '/usr/bin/firefox', 'PASSWORD': 'session-secret'}
+    LOCK = '/config/.config/mozilla/firefox/abcd1234.default-release/lock'
+
+    def test_the_firefox_holding_its_profile_receives_the_tab_and_its_exit_status_is_kept(self):
+        url = 'https://example.com/?x=$(id)'
+        for status in (0, 3):
+            with self.subTest(status=status):
+                container = BrowserContainer({394: (self.FIREFOX, 1000, self.DESKTOP)}, {self.LOCK: '172.30.0.3:+394'},
+                                             firefox_exit=status)
+                self.assertEqual(container.probe(url), status)
+                [(args, options)] = container.runs
+                self.assertEqual(args, ['firefox', '--new-tab', url])
+                self.assertEqual(options['timeout'], 15)
+                # Display and session variables only: never the desktop's or the container's credentials.
+                self.assertEqual(options['env'], {'PATH': '/usr/bin:/bin', 'HOME': '/config', 'DISPLAY': ':0',
+                                                  'WAYLAND_DISPLAY': 'wayland-1', 'XDG_RUNTIME_DIR': '/config/.XDG'})
+
+    def test_a_firefox_still_starting_is_never_sent_a_tab(self):
+        # Observed on Windows (2026-11-13): the desktop's Firefox 0.2 s into start-up, before it held its profile.
+        # The `firefox --new-tab` sent then started a second Firefox, which became the browser (or left the
+        # desktop's unreachable) and was ended by the 15-second timeout. Nothing may be started in that state.
+        container = BrowserContainer({394: (self.FIREFOX, 1000, self.DESKTOP)})
+        result = container.probe()
+        self.assertEqual(container.runs, [])
+        self.assertIsInstance(result, str)  # a message: exit status 1, and the launcher retries
+        self.assertIn('still starting', result)
+
+    def test_a_lock_held_by_another_process_does_not_count(self):
+        # The lock left by an instance that was ended, while the desktop's own Firefox has not taken it yet.
+        container = BrowserContainer({394: (self.FIREFOX, 1000, self.DESKTOP),
+                                      1022: (['/usr/lib/firefox/firefox', '--new-tab', 'about:blank'], 1000, self.DESKTOP)},
+                                     {self.LOCK: '172.30.0.3:+417'})
+        result = container.probe()
+        self.assertEqual(container.runs, [])
+        self.assertIn('still starting', result)
+
+    def test_the_legacy_profile_directory_and_a_signature_without_plus_are_recognised(self):
+        container = BrowserContainer({394: (self.FIREFOX, 1000, self.DESKTOP)},
+                                     {'/config/.mozilla/firefox/x.default-release/lock': '127.0.0.1:394'})
+        self.assertEqual(container.probe(), 0)
+        self.assertEqual(len(container.runs), 1)
+
+    def test_content_processes_other_users_and_displayless_processes_are_not_the_desktop(self):
+        locks = {f'/config/.config/mozilla/firefox/p{pid}/lock': f'172.30.0.3:+{pid}' for pid in (10, 11, 12)}
+        container = BrowserContainer({10: (['/usr/lib/firefox/firefox', '-contentproc', '-isForBrowser'], 1000, self.DESKTOP),
+                                      11: (self.FIREFOX, 0, self.DESKTOP),
+                                      12: (self.FIREFOX, 1000, {'HOME': '/config'})}, locks)
+        self.assertEqual(container.probe(), 'No running Firefox desktop was found')
+        self.assertEqual(container.runs, [])
+
+
+def held_firefox_fixture():
+    """tests/integration.FROZEN_FIREFOX as a module namespace, its setup not run; signal numbers as on Linux."""
+    import types
+    import integration
+    namespace = {'__name__': 'held_firefox_fixture'}
+    exec(integration.FROZEN_FIREFOX, namespace)
+    namespace['signal'] = types.SimpleNamespace(SIGTERM=15, SIGKILL=9, SIGSTOP=19, SIGCONT=18)
+    return integration, namespace
+
+
+class ProcessTable:
+    """The browser container's processes as the fixture sees them: pid -> (argv, uid, state, parent, process group).
+
+    Signals act as a kernel's would: SIGTERM ends a running process, and a stopped one once SIGCONT arrives (unless it
+    `ignores` SIGTERM); SIGKILL ends anything but a process that `survives`. An ended child of the fixture stays a
+    zombie until it is reaped; other ended processes disappear, and their children move to PID 1."""
+    FIREFOX = [b'/usr/lib/firefox/firefox', b'about:blank']
+
+    def __init__(self, table, fixture_child, ignores=(), survives=()):
+        self.table = {pid: list(entry) for pid, entry in table.items()}
+        self.child, self.ignores, self.survives, self.signals, self.pending = fixture_child, set(ignores), set(survives), [], set()
+
+    def processes(self):
+        return {pid: tuple(entry) for pid, entry in self.table.items()}
+
+    def exit(self, pid):
+        for entry in self.table.values():
+            if entry[3] == pid:
+                entry[3] = 1
+        if pid == self.child:
+            self.table[pid][0], self.table[pid][2] = [], 'Z'
+        else:
+            del self.table[pid]
+
+    def kill(self, pid, number):
+        self.signals.append((pid, number))
+        if pid not in self.table or self.table[pid][2] == 'Z':
+            raise ProcessLookupError(pid)
+        if number == 9 and pid not in self.survives:
+            self.exit(pid)
+        elif number == 15 and pid not in self.ignores:
+            if self.table[pid][2] == 'T':
+                self.pending.add(pid)
+            else:
+                self.exit(pid)
+        elif number == 18 and self.table[pid][2] == 'T':
+            self.table[pid][2] = 'S'
+            if pid in self.pending:
+                self.exit(pid)
+
+    def popen(self):
+        import types
+        table = self
+
+        def poll():
+            if table.table.get(table.child, [None, None, None])[2] == 'Z':
+                del table.table[table.child]
+            return None
+        return types.SimpleNamespace(pid=self.child, poll=poll)
+
+
+class SteppedClock:   # a stand-in for time.monotonic and time.sleep in the fixture's bounded waits
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+class HeldFirefoxFixtureTests(unittest.TestCase):
+    """tests/integration.FROZEN_FIREFOX: the held start-up the frozen-Firefox regression depends on.
+
+    A Firefox started and then stopped can win the race and take its profile lock before the stop lands. The setup
+    must see the precondition itself, end a lost attempt with everything it started and confirm that, retry within a
+    bound, and otherwise fail as a fixture failure. It reads locks with the production opener's own lines."""
+    FIREFOX = ProcessTable.FIREFOX
+
+    def table(self, **changes):
+        table = {1: ([b's6-svscan'], 0, 'S', 0, 1), 650: ([b'python3', b'-c'], 1000, 'S', 1, 640),
+                 700: (self.FIREFOX, 1000, 'T', 650, 700)}
+        table.update(changes)
+        return table
+
+    def test_profile_locks_are_read_by_the_production_openers_own_lines(self):
+        import fnmatch
+        import types
+        integration, fixture = held_firefox_fixture()
+        reader = integration.production_lock_reader()
+        self.assertIn(reader, open_url.OPEN_PROBE)
+        self.assertIn('os.readlink(lock)', reader)
+        self.assertEqual(fixture['LOCK_READER'], reader)
+        locks = {'/config/.config/mozilla/firefox/ab.default-release/lock': '172.30.0.3:+394',
+                 '/config/.mozilla/firefox/cd.default/lock': '172.30.0.3:812'}
+        fixture['glob'] = types.SimpleNamespace(glob=lambda pattern: sorted(p for p in locks if fnmatch.fnmatchcase(p, pattern)))
+        fixture['os'] = types.SimpleNamespace(readlink=locks.__getitem__)
+        self.assertEqual(fixture['lock_holders'](), {'394', '812'})
+
+    def test_the_precondition_is_a_stopped_desktop_firefox_without_a_lock_and_alone(self):
+        _, fixture = held_firefox_fixture()
+        precondition = fixture['precondition']
+        content = ([b'/usr/lib/firefox/firefox', b'-contentproc', b'-isForBrowser'], 1000, 'T', 700, 700)
+        self.assertIsNone(precondition(700, self.table(), set()))
+        self.assertIsNone(precondition(700, self.table(), {'394'}))   # a stale lock naming another PID
+        self.assertIsNone(precondition(700, {**self.table(), **{710: content}}, set()))  # its own content process
+        for table, holders, expected in (
+                (self.table(), {'700'}, 'took its profile lock before it was stopped'),
+                ({**self.table(), **{700: (self.FIREFOX, 1000, 'S', 650, 700)}}, set(), 'is not stopped (state S)'),
+                ({**self.table(), **{700: (self.FIREFOX, 1001, 'T', 650, 700)}}, set(), 'does not run as UID 1000'),
+                ({**self.table(), **{700: ([b'/bin/sleep', b'9'], 1000, 'T', 650, 700)}}, set(), 'not a Firefox browser'),
+                ({**self.table(), **{700: content}}, set(), 'not a Firefox browser'),
+                ({1: ([b's6-svscan'], 0, 'S', 0, 1)}, set(), 'no longer exists'),
+                ({**self.table(), **{800: ([b'firefox', b'--new-tab', b'about:blank'], 1000, 'S', 1, 800)}}, set(),
+                 'another Firefox browser process exists')):
+            with self.subTest(expected=expected):
+                self.assertIn(expected, precondition(700, table, holders))
+
+    def test_a_lost_race_is_ended_and_confirmed_gone_before_the_next_start(self):
+        import types
+        _, fixture = held_firefox_fixture()
+        events, pids = [], iter([701, 702])
+
+        def start():
+            child = types.SimpleNamespace(pid=next(pids))
+            events.append(('start', child.pid))
+            return child
+
+        def observe(pid):
+            events.append(('observe', pid))
+            return 'lost the race: the started Firefox took its profile lock before it was stopped' if pid == 701 else None
+
+        def end(child):
+            events.append(('end', child.pid))
+            return True
+        child, record = fixture['establish'](start, observe, end, clock=lambda: 0.0)
+        self.assertEqual(child.pid, 702)
+        self.assertEqual(events, [('start', 701), ('observe', 701), ('end', 701), ('start', 702), ('observe', 702)])
+        self.assertEqual(record, [{'attempt': 1, 'ended': True,
+                                   'result': 'lost the race: the started Firefox took its profile lock before it was stopped'},
+                                  {'attempt': 2, 'result': 'established'}])
+
+    def test_the_setup_gives_up_after_three_lost_attempts(self):
+        import types
+        _, fixture = held_firefox_fixture()
+        starts, ends = [], []
+        child, record = fixture['establish'](lambda: starts.append(1) or types.SimpleNamespace(pid=700 + len(starts)),
+                                             lambda pid: 'lost the race', lambda child: ends.append(child.pid) or True,
+                                             clock=lambda: 0.0)
+        self.assertEqual(fixture['ATTEMPTS'], 3)
+        self.assertIsNone(child)
+        self.assertEqual((len(starts), ends), (3, [701, 702, 703]))
+        self.assertEqual([r['attempt'] for r in record], [1, 2, 3])
+
+    def test_the_setup_starts_nothing_after_its_deadline(self):
+        import types
+        _, fixture = held_firefox_fixture()
+        clock = SteppedClock()
+
+        def start():   # each attempt takes 40 seconds
+            clock.sleep(40)
+            return types.SimpleNamespace(pid=700 + int(clock.now))
+        child, record = fixture['establish'](start, lambda pid: 'lost the race', lambda child: True, clock=clock, seconds=60)
+        self.assertIsNone(child)
+        self.assertEqual(len(record), 2)
+
+    def test_an_attempt_that_cannot_be_ended_stops_the_setup(self):
+        import types
+        _, fixture = held_firefox_fixture()
+        starts = []
+        child, record = fixture['establish'](lambda: starts.append(1) or types.SimpleNamespace(pid=701),
+                                             lambda pid: 'lost the race', lambda child: False, clock=lambda: 0.0)
+        self.assertIsNone(child)
+        self.assertEqual((len(starts), record), (1, [{'attempt': 1, 'result': 'lost the race', 'ended': False}]))
+
+    def test_an_error_while_observing_ends_that_attempt(self):
+        import types
+        _, fixture = held_firefox_fixture()
+        ended = []
+
+        def observe(pid):
+            raise OSError('proc vanished')
+        with self.assertRaises(OSError):
+            fixture['establish'](lambda: types.SimpleNamespace(pid=701), observe, lambda child: ended.append(child.pid),
+                                 clock=lambda: 0.0)
+        self.assertEqual(ended, [701])
+
+    def test_ending_an_attempt_signals_it_and_everything_it_started_and_waits_until_they_are_gone(self):
+        _, fixture = held_firefox_fixture()
+        content = [b'/usr/lib/firefox/firefox', b'-contentproc', b'-isForBrowser']
+        processes = ProcessTable({**self.table(), **{
+            701: (content, 1000, 'T', 700, 700),                            # its content process, in its group
+            702: ([b'/usr/lib/firefox/glxtest'], 1000, 'S', 701, 700),      # a grandchild
+            703: ([b'/usr/lib/firefox/helper'], 1000, 'S', 700, 703),       # a child in a group of its own
+            900: (self.FIREFOX, 1000, 'S', 1, 900)}}, 700)                  # unrelated: never signalled
+        fixture['processes'] = processes.processes
+        clock = SteppedClock()
+        self.assertTrue(fixture['end'](processes.popen(), clock=clock, sleep=clock.sleep, kill=processes.kill))
+        self.assertEqual({pid for pid, _ in processes.signals}, {700, 701, 702, 703})
+        self.assertNotIn(9, {number for _, number in processes.signals})   # SIGTERM (and SIGCONT) were enough
+        self.assertEqual(sorted(processes.table), [1, 650, 900])           # gone, and the started Firefox reaped
+
+    def test_sigkill_follows_an_ignored_sigterm_and_a_survivor_fails_the_attempt(self):
+        _, fixture = held_firefox_fixture()
+        for survives, expected in ((set(), True), ({701}, False)):
+            with self.subTest(survives=survives):
+                processes = ProcessTable({**self.table(), **{701: (self.FIREFOX[:1] + [b'-contentproc'], 1000, 'S', 700, 700)}},
+                                         700, ignores={701}, survives=survives)
+                fixture['processes'] = processes.processes
+                clock = SteppedClock()
+                self.assertIs(fixture['end'](processes.popen(), clock=clock, sleep=clock.sleep, kill=processes.kill), expected)
+                self.assertIn((701, 9), processes.signals)
+                self.assertLessEqual(clock.now, fixture['END_SECONDS'] + 1)
 
 
 class Recorder:
@@ -162,6 +547,13 @@ class Recorder:
         s = self.settings
         if call[:-1] == discovery('')[:-1]:
             return self.discover(call[-1])
+        if call[:3] == ['docker', 'context', 'show']:
+            return 0, s.get('context', 'desktop-linux') + '\n'
+        if call[:3] == ['docker', 'context', 'inspect']:
+            endpoints = s.get('endpoints', {})
+            endpoint = endpoints(call[-1], self.nth('inspect ' + call[-1])) if callable(endpoints) else \
+                endpoints.get(call[-1], 'npipe:////./pipe/dockerDesktopLinuxEngine')
+            return (1, '', 'context not found') if endpoint is None else (0, json.dumps(endpoint) + '\n')
         if call[:3] == COMPOSE + ['config']:
             mode = 'vpn' if any('vpn' in name for name in self.selected) else 'direct'
             model = compose_model(mode, self.env, s.get('root', ''))
@@ -250,21 +642,23 @@ class Outcome:
 
 class LauncherCase(unittest.TestCase):
     def setUp(self):
-        self.root = Path(tempfile.mkdtemp(prefix='safebrowse-unit-'))
-        self.addCleanup(shutil.rmtree, self.root, True)
-        (self.root / '.env').write_text(CREDENTIALS)
+        self.root = Path(fixture_paths.mkdtemp('safebrowse-unit-'))
+        self.addCleanup(fixture_paths.remove_tree, self.root)
+        (self.root / '.env').write_text(CREDENTIALS, encoding="utf-8", newline="\n")
         (self.root / 'gateway').mkdir()
         for name in safebrowse.SECURITY_INPUTS:
             shutil.copyfile(ROOT / name, self.root / name)
 
     def runtime_state(self):
         (self.root / '.runtime').mkdir(mode=0o755, exist_ok=True)
-        (self.root / '.runtime/network.json').write_text('{"subnet": "172.31.9.0/24"}\n')
+        (self.root / '.runtime/network.json').write_text('{"subnet": "172.31.9.0/24"}\n', encoding="utf-8", newline="\n")
 
-    def invoke(self, *argv, environ=None, desktop=None, run=None, euid=1000, **settings):
+    def invoke(self, *argv, environ=None, desktop=None, run=None, euid=1000, platform=None, **settings):
         recorder, clock, desktop = Recorder(root=str(self.root), **settings), Clock(), desktop or Desktop()
+        # The lifecycle is the same on every host; Windows-only host checks have their own tests (WindowsHostTests).
         host = safebrowse.Host(session=safebrowse.Session(root=self.root), run=run or recorder, fetch=desktop,
-                               environ=environ or {}, monotonic=clock.monotonic, sleep=clock.sleep, euid=lambda: euid)
+                               environ=environ or {}, monotonic=clock.monotonic, sleep=clock.sleep, euid=lambda: euid,
+                               platform=platform or safebrowse.Platform())
         stdout, stderr = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             code = safebrowse.main(list(argv), host=host)
@@ -732,7 +1126,17 @@ class LineEndingTests(LauncherCase):
         self.assertEqual(outcome.recorder.env_of(COMPOSE + ['up', '-d'])['SANDBOX_PASSWORD'], 'test-password')
 
 
-@unittest.skipUnless(shutil.which('git') and (ROOT / '.git').exists(), 'needs Git and a Git checkout')
+def checkout_git():
+    """Git for the clone fixture: an explicit PATH executable on Windows, the existing POSIX discovery elsewhere."""
+    if not WINDOWS:
+        return shutil.which('git')
+    try:
+        return ws.host_executable('git')
+    except ws.ExecutableNotFoundError:
+        return None
+
+
+@unittest.skipUnless(checkout_git() and (ROOT / '.git').exists(), 'needs Git and a Git checkout')
 class WindowsCheckoutTests(unittest.TestCase):
     """A clone made with Windows-style Git settings (core.autocrlf=true, core.eol=crlf)."""
     COVERED = ('*.sh', 'scripts/*.py', 'docker-compose.yml', 'Dockerfile', '.dockerignore', 'gateway/*', 'policies/*.json',
@@ -740,8 +1144,8 @@ class WindowsCheckoutTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.temp = Path(tempfile.mkdtemp(prefix='safebrowse-checkout-'))
-        cls.addClassCleanup(shutil.rmtree, cls.temp, True)
+        cls.temp = Path(fixture_paths.mkdtemp('safebrowse-checkout-'))
+        cls.addClassCleanup(fixture_paths.remove_tree, cls.temp)
         # Isolated from the user's and the system's Git configuration; the real checkout is only read.
         cls.env = {'PATH': os.environ['PATH'], 'HOME': str(cls.temp), 'GIT_CONFIG_GLOBAL': os.devnull,
                    'GIT_CONFIG_SYSTEM': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_TERMINAL_PROMPT': '0',
@@ -753,7 +1157,7 @@ class WindowsCheckoutTests(unittest.TestCase):
 
     @classmethod
     def git(cls, cwd, *args):
-        return subprocess.run(['git', *args], cwd=str(cwd), env=cls.env, capture_output=True, text=True, check=True)
+        return subprocess.run([checkout_git(), *args], cwd=str(cwd), env=cls.env, capture_output=True, text=True, check=True)
 
     def checkout(self, label, attributes):
         origin, work = self.temp / (label + '-origin'), self.temp / (label + '-work')
@@ -765,14 +1169,29 @@ class WindowsCheckoutTests(unittest.TestCase):
         self.git(origin, 'init', '--quiet')
         self.git(origin, 'add', '--all')
         self.git(origin, 'commit', '--quiet', '--message', 'fixture')
-        self.git(self.temp, 'clone', '--quiet', '--config', 'core.autocrlf=true', '--config', 'core.eol=crlf',
-                 str(origin), str(work))
+        # --no-hardlinks: a local clone otherwise gives its origin's object files a second name instead of
+        # copying them. Git writes those files read-only, and Windows cannot delete a read-only file; the
+        # fixture cleanup, rightly, will not make a file writable under a name it does not own.
+        self.git(self.temp, 'clone', '--quiet', '--no-hardlinks', '--config', 'core.autocrlf=true',
+                 '--config', 'core.eol=crlf', str(origin), str(work))
         return work
+
+    @staticmethod
+    def identities(tree):
+        """{(device, file number): link count} for every ordinary file below `tree`; nothing is followed."""
+        found = {}
+        for directory, _, names in os.walk(tree):
+            for name in names:
+                info = os.lstat(os.path.join(directory, name))
+                if stat.S_ISREG(info.st_mode):
+                    found[(info.st_dev, info.st_ino)] = info.st_nlink
+        return found
 
     def launch(self, root):
         recorder = Recorder()
         host = safebrowse.Host(session=safebrowse.Session(root=root), run=recorder, fetch=Desktop(), environ={},
-                               monotonic=Clock().monotonic, sleep=lambda seconds: None, euid=lambda: 1000)
+                               monotonic=Clock().monotonic, sleep=lambda seconds: None, euid=lambda: 1000,
+                               platform=safebrowse.Platform())
         stderr = io.StringIO()
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
             code = safebrowse.main(['run', '--resume'], host=host)
@@ -791,8 +1210,23 @@ class WindowsCheckoutTests(unittest.TestCase):
                 self.assertNotIn(b'\r', path.read_bytes())
                 self.assertEqual(path.read_bytes(), (ROOT / path.relative_to(work)).read_bytes())
         safebrowse.check_security_inputs(safebrowse.Host(session=safebrowse.Session(root=work), run=Recorder(), environ={}))
-        self.assertEqual(subprocess.run(['bash', '-n', str(work / 'run.sh')], capture_output=True).returncode, 0)
+        if not WINDOWS:  # the POSIX wrappers; on Windows 'bash' may be the WSL launcher, which is never started
+            self.assertEqual(subprocess.run(['bash', '-n', str(work / 'run.sh')], capture_output=True).returncode, 0)
         self.assertEqual(self.git(work, 'status', '--porcelain').stdout, '')
+
+    def test_the_clone_shares_no_file_with_its_origin(self):
+        # File identity, as the filesystem reports it: true of loose and of packed objects alike. That
+        # Windows then deletes these independent read-only files is not shown here but by this class's
+        # own cleanup, on Windows.
+        work = self.checkout('independent', True)
+        origin = work.with_name('independent-origin')
+        ours, theirs = self.identities(origin), self.identities(work)
+        for tree in (origin, work):
+            self.assertTrue(self.identities(tree / '.git' / 'objects'), f'no object files in {tree.name}')
+        self.assertEqual(set(ours) & set(theirs), set(), 'a file of the clone is a second name of a file of its origin')
+        self.assertEqual({count for count in {**ours, **theirs}.values()}, {1})
+        self.assertEqual(self.git(work, 'status', '--porcelain').stdout, '')   # and it is a complete, real clone
+        self.assertEqual(self.git(work, 'rev-parse', 'HEAD').stdout, self.git(origin, 'rev-parse', 'HEAD').stdout)
 
     def test_same_settings_without_attributes_give_crlf_and_the_launcher_refuses_it(self):
         work = self.checkout('plain', False)
@@ -803,9 +1237,31 @@ class WindowsCheckoutTests(unittest.TestCase):
         self.assertFalse((work / '.env').exists() or (work / '.runtime').exists())
 
 
+@unittest.skipUnless(checkout_git() and (ROOT / '.git').exists(), 'needs Git and a Git checkout')
+class CheckoutFixtureCleanupTests(unittest.TestCase):
+    """WindowsCheckoutTests run to their end, class fixture and registered cleanup included, as unittest runs them."""
+
+    def test_the_checkout_tests_pass_and_their_registered_cleanup_removes_the_whole_fixture(self):
+        seen = {}
+
+        def test_zz_what_the_fixture_holds(case):   # runs last: the trees the other tests cloned
+            seen['trees'] = sorted(os.listdir(case.temp))
+            seen['objects'] = sum(len(case.identities(case.temp / tree / '.git' / 'objects')) for tree in seen['trees'])
+        nested = type('NestedCheckoutTests', (WindowsCheckoutTests,), {'test_zz_what_the_fixture_holds': test_zz_what_the_fixture_holds})
+        result = unittest.TestResult()
+        unittest.defaultTestLoader.loadTestsFromTestCase(nested).run(result)
+        # A leftover is an error of the class's cleanup (fixture_paths.remove_tree raises CleanupError).
+        self.assertEqual((result.errors, result.failures, result.skipped), ([], [], []))
+        self.assertEqual(result.testsRun, 4)
+        self.assertEqual(seen['trees'], ['attributes-origin', 'attributes-work', 'independent-origin', 'independent-work',
+                                         'plain-origin', 'plain-work'])
+        self.assertGreater(seen['objects'], 6)
+        self.assertFalse(os.path.lexists(nested.temp), f'the checkout fixture was left behind: {nested.temp}')
+
+
 class CredentialTests(LauncherCase):
     def rejected(self, text):
-        (self.root / '.env').write_text(text)
+        (self.root / '.env').write_text(text, encoding="utf-8", newline="\n")
         outcome = self.launch(existing=True)
         self.assertEqual(outcome.code, 1)
         self.assertIn('.env must contain unquoted', outcome.stderr)
@@ -877,24 +1333,55 @@ class CredentialTests(LauncherCase):
             os.umask(previous)
         self.assertEqual(outcome.code, 0, outcome.stderr)
         path = self.root / '.env'
-        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
-        user, password = safebrowse.parse_credentials(path.read_text())
+        fixture_paths.assert_private_file(self, path)
+        user, password = safebrowse.parse_credentials(path.read_text(encoding="utf-8"))
         self.assertEqual(user, 'sandbox')
         self.assertRegex(password, r'\A[0-9a-f]{32}\Z')
         self.assertEqual(outcome.recorder.env_of(COMPOSE + ['up', '-d'])['SANDBOX_PASSWORD'], password)
         other = self.root / 'other.env'
         safebrowse.create_credentials(other)
-        self.assertNotEqual(safebrowse.parse_credentials(other.read_text())[1], password)
+        self.assertNotEqual(safebrowse.parse_credentials(other.read_text(encoding="utf-8"))[1], password)
 
+    @unittest.skipIf(WINDOWS, 'POSIX restricts the mode of an existing .env; Windows refuses one that is not private '
+                              '(test_existing_credentials_that_are_not_private_are_refused_on_windows)')
     def test_existing_credentials_are_preserved_and_restricted(self):
         path = self.root / '.env'
         path.chmod(0o644)
         self.assertEqual(self.launch().code, 0)
-        self.assertEqual(path.read_text(), CREDENTIALS)
+        self.assertEqual(path.read_text(encoding="utf-8"), CREDENTIALS)
         self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
         with self.assertRaises(FileExistsError):
             safebrowse.create_credentials(path)
-        self.assertEqual(path.read_text(), CREDENTIALS)
+        self.assertEqual(path.read_text(encoding="utf-8"), CREDENTIALS)
+
+    @unittest.skipUnless(WINDOWS, 'Windows DACLs')
+    def test_existing_credentials_that_are_not_private_are_refused_on_windows(self):
+        path = self.root / '.env'
+        path.unlink()
+        safebrowse.create_credentials(path)  # private, exactly as a first run creates it
+        content = path.read_bytes()
+        self.assertEqual(self.launch().code, 0)  # a private .env is used as it is
+        self.assertEqual(path.read_bytes(), content)
+        with self.assertRaises(FileExistsError):
+            safebrowse.create_credentials(path)
+        # Users (S-1-5-32-545) may read it: refused, never repaired, never printed, nothing contacted.
+        fixture_paths.icacls(path, '/grant', '*S-1-5-32-545:(R)')
+        before = ws.security_descriptor_sddl(path)
+        outcome = self.launch()
+        self.assertEqual(outcome.code, 1)
+        self.assertIn('credentials in it may already be exposed', outcome.stderr)
+        self.assertNotIn(safebrowse.parse_credentials(content.decode())[1], outcome.stdout + outcome.stderr)
+        self.assertNotDiscovered(outcome)
+        self.assertEqual((path.read_bytes(), ws.security_descriptor_sddl(path)), (content, before))
+        self.assertFalse((self.root / '.runtime').exists())
+        # The same file in a directory that another account could replace is refused the same way.
+        fixture_paths.icacls(path, '/remove:g', '*S-1-5-32-545')
+        fixture_paths.icacls(self.root, '/grant', '*S-1-5-32-545:(DC)')
+        outcome = self.launch()
+        self.assertEqual(outcome.code, 1)
+        self.assertRegex(outcome.stderr, 'may already be exposed|cannot be kept in it safely')
+        self.assertNotDiscovered(outcome)
+        self.assertEqual(path.read_bytes(), content)
 
     def test_password_is_shown_only_in_the_successful_login_banner(self):
         outcome = self.launch('--url', 'https://example.com/')
@@ -910,8 +1397,13 @@ class CredentialTests(LauncherCase):
     @unittest.skipIf(hasattr(os, 'geteuid') and os.geteuid() == 0, 'root ignores directory permissions')
     def test_credential_creation_failure_stops_before_any_session_change(self):
         (self.root / '.env').unlink()
-        self.root.chmod(0o555)
-        self.addCleanup(self.root.chmod, 0o755)
+        if WINDOWS:
+            # This fixture's own DACL denies its owner adding files, as mode 0555 does on POSIX.
+            fixture_paths.icacls(self.root, '/deny', f'*{ws.current_user_sid()}:(WD)')
+            self.addCleanup(fixture_paths.icacls, self.root, '/remove:d', f'*{ws.current_user_sid()}')
+        else:
+            self.root.chmod(0o555)
+            self.addCleanup(self.root.chmod, 0o755)
         outcome = self.launch()
         self.assertEqual(outcome.code, 1)
         self.assertIn('could not write .env', outcome.stderr)
@@ -920,27 +1412,45 @@ class CredentialTests(LauncherCase):
     def test_links_and_special_files_are_rejected(self):
         path = self.root / '.env'
         real = self.root / 'real.env'
-        real.write_text(CREDENTIALS)
+        real.write_text(CREDENTIALS, encoding="utf-8", newline="\n")
         real.chmod(0o644)
+        permissions = fixture_paths.permissions(real)
 
         def replace(make):
             if os.path.lexists(path):
-                path.rmdir() if path.is_dir() and not path.is_symlink() else path.unlink()
+                if fixture_paths.is_link(path):
+                    fixture_paths.remove_link(path)
+                else:
+                    path.rmdir() if path.is_dir() else path.unlink()
             make()
 
-        cases = [('symlink', lambda: path.symlink_to(real)), ('dangling symlink', lambda: path.symlink_to(self.root / 'absent')),
-                 ('directory', path.mkdir)]
+        cases = [('directory', path.mkdir, '.env must be a regular file.')]
+        if WINDOWS:
+            # Junctions need no privilege; a file symlink does, so a second hard link stands in where it cannot be made.
+            cases += [('junction', lambda: fixture_paths.link_directory(path, self.root), 'not a symlink'),
+                      ('dangling junction', lambda: fixture_paths.link_directory(path, self.root / 'absent'), 'not a symlink'),
+                      ('second name', lambda: os.link(real, path), 'it has other hard links')]
+            try:
+                (self.root / 'probe.link').symlink_to(real)
+                (self.root / 'probe.link').unlink()
+                cases += [('symlink', lambda: path.symlink_to(real), 'not a symlink')]
+            except OSError:
+                pass  # NOT VERIFIED here: creating a file symlink needs a privilege or Developer Mode
+        else:
+            cases += [('symlink', lambda: path.symlink_to(real), 'not a symlink'),
+                      ('dangling symlink', lambda: path.symlink_to(self.root / 'absent'), 'not a symlink')]
         if hasattr(os, 'mkfifo'):
-            cases.append(('fifo', lambda: os.mkfifo(path)))
-        for name, make in cases:
+            cases.append(('fifo', lambda: os.mkfifo(path), '.env must be a regular file.'))
+        for name, make, phrase in cases:
             with self.subTest(kind=name):
                 replace(make)
                 outcome = self.launch()
                 self.assertEqual(outcome.code, 1)
-                self.assertIn('not a symlink' if 'symlink' in name else '.env must be a regular file.', outcome.stderr)
+                self.assertIn(phrase, outcome.stderr)
                 self.assertNotDiscovered(outcome)
         self.assertFalse((self.root / 'absent').exists())
-        self.assertEqual(stat.S_IMODE(real.stat().st_mode), 0o644)  # the link target was not touched
+        self.assertEqual(real.read_text(encoding="utf-8"), CREDENTIALS)
+        self.assertEqual(fixture_paths.permissions(real), permissions)  # the link target was not touched
 
 
 class ReadinessTests(unittest.TestCase):
@@ -1060,18 +1570,40 @@ class SlowHeaders:
         self.listener.close()
 
 
-@unittest.skipUnless(shutil.which('openssl'), 'OpenSSL creates the self-signed test certificate')
+# A synthetic, self-signed certificate and key for the loopback test servers below, and nothing else. They
+# are fixed so that these regressions run without a host OpenSSL (Windows has none by default); the probe
+# never checks certificates on its one loopback connection, so what matters is only that TLS is real.
+TEST_ONLY_CERTIFICATE = """-----BEGIN CERTIFICATE-----
+MIIBwzCCAWmgAwIBAgIUAgWnh/hrOI4wEJSo6zNCFRxounkwCgYIKoZIzj0EAwIw
+NjE0MDIGA1UEAwwrU2FmZUJyb3dzZSB1bml0IHRlc3QgKHN5bnRoZXRpYywgdGVz
+dCBvbmx5KTAgFw0yNjExMTIyMjI4MjJaGA8yMTI2MTAxOTIyMjgyMlowNjE0MDIG
+A1UEAwwrU2FmZUJyb3dzZSB1bml0IHRlc3QgKHN5bnRoZXRpYywgdGVzdCBvbmx5
+KTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABD8gn0IpVOHC1FILCjduQzRv7Y6l
+kSgxNiHlhIDL1HKRBFDLlhGaxH1FSgqEtNcbW2eVNZt3XCFCW3LvU9sSBhCjUzBR
+MB0GA1UdDgQWBBQjQF7OPkJr988TAL+r3h81ry4Z6jAfBgNVHSMEGDAWgBQjQF7O
+PkJr988TAL+r3h81ry4Z6jAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0gA
+MEUCIQD6NTLV5jCP9DOiPxB/hGl96NJIKg7wAtzAO3uNdmchDgIgDghGPzCSjhBP
+bFIT0vL4WD/lXLoUZL4p0Z5zi44Np2g=
+-----END CERTIFICATE-----
+"""
+TEST_ONLY_KEY = """-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgxzTkGPGorUC5sNwN
+28U0lbPR91voIO6ytuZfZb+3hh2hRANCAAQ/IJ9CKVThwtRSCwo3bkM0b+2OpZEo
+MTYh5YSAy9RykQRQy5YRmsR9RUoKhLTXG1tnlTWbd1whQlty71PbEgYQ
+-----END PRIVATE KEY-----
+"""
+
+
 class DesktopProbeTests(unittest.TestCase):
     """The real probe against local servers that use a self-signed certificate."""
 
     @classmethod
     def setUpClass(cls):
-        cls.directory = tempfile.mkdtemp(prefix='safebrowse-tls-')
-        cls.addClassCleanup(shutil.rmtree, cls.directory, True)
+        cls.directory = fixture_paths.mkdtemp('safebrowse-tls-')
+        cls.addClassCleanup(fixture_paths.remove_tree, cls.directory)
         cert, key = os.path.join(cls.directory, 'cert.pem'), os.path.join(cls.directory, 'key.pem')
-        subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
-                        '-subj', '/CN=SafeBrowse unit test', '-keyout', key, '-out', cert],
-                       check=True, capture_output=True)
+        Path(cert).write_bytes(TEST_ONLY_CERTIFICATE.encode('ascii'))
+        Path(key).write_bytes(TEST_ONLY_KEY.encode('ascii'))
         cls.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         cls.tls.load_cert_chain(cert, key)
 
@@ -1228,6 +1760,145 @@ class DesktopProbeTests(unittest.TestCase):
         self.assertFalse(safebrowse.desktop_ready(safebrowse.desktop_status, port, 'sandbox', 'test-password'))
 
 
+class FakeWindowsPlatform(safebrowse.WindowsPlatform):
+    """The real Windows endpoint rules, with the token and the checkout assessment supplied by the test."""
+
+    def __init__(self, elevated=False, host_problem=None):
+        super().__init__()
+        self._elevated, self.host_problem, self.required = elevated, host_problem, []
+
+    def elevated(self):
+        return self._elevated
+
+    def require_host(self, host, command):
+        self.required.append(command)
+        if self.host_problem:
+            raise safebrowse.Fatal(self.host_problem)
+
+
+DAEMON = ('info', 'version', 'network', 'inspect', 'compose', 'image', 'pull', 'exec', 'logs')
+
+
+class WindowsHostTests(LauncherCase):
+    """The Windows host checks of the one shared launcher. Platform independent: the rules are pure."""
+
+    def windows(self, *argv, platform=None, **settings):
+        platform = platform or FakeWindowsPlatform()
+        return self.invoke(*argv, platform=platform, **settings), platform
+
+    def daemon_calls(self, outcome):
+        return [call for call in outcome.calls if call[:1] == ['docker'] and call[1] in DAEMON]
+
+    def test_no_daemon_is_contacted_through_an_endpoint_that_is_not_the_local_pipe(self):
+        refusals = {
+            'remote TCP': ({}, {'endpoints': {'desktop-linux': 'tcp://203.0.113.5:2376'}}),
+            'SSH': ({}, {'endpoints': {'desktop-linux': 'ssh://user@remote.example'}}),
+            'named pipe on another computer': ({}, {'endpoints': {'desktop-linux': 'npipe://buildhost/pipe/docker_engine'}}),
+            'DOCKER_HOST disagrees with the context': ({'DOCKER_HOST': 'tcp://203.0.113.5:2376'}, {}),
+            'DOCKER_CONTEXT is not the selected one': ({'DOCKER_CONTEXT': 'remote'}, {}),
+            'both set, different endpoints': ({'DOCKER_HOST': 'npipe:////./pipe/dockerDesktopLinuxEngine',
+                                               'DOCKER_CONTEXT': 'remote'},
+                                              {'endpoints': {'remote': 'tcp://203.0.113.5:2376'}}),
+            'context cannot be read': ({}, {'endpoints': {'desktop-linux': None}}),
+        }
+        for label, (environ, settings) in refusals.items():
+            for argv in (('run',), ('run', '--fresh'), ('stop',), ('logs',), ('verify',), ('pin',)):
+                with self.subTest(case=label, argv=argv):
+                    outcome, _ = self.windows(*argv, environ=dict(environ), existing=True, **settings)
+                    self.assertEqual(outcome.code, 1)
+                    self.assertIn('No Docker daemon was contacted and nothing was changed', outcome.stderr)
+                    self.assertEqual(self.daemon_calls(outcome), [])
+                    self.assertFalse([call for call in outcome.calls if call[0] in ('network.py', 'verify.py', 'pin.py')])
+                    self.assertNotIn('203.0.113.5', outcome.stdout + outcome.stderr)   # the address is never repeated
+                    self.assertFalse((self.root / '.runtime').exists())
+
+    def test_the_established_pipe_is_what_every_later_process_uses(self):
+        outcome, _ = self.windows('run', '--url', 'https://example.com/', environ={'DOCKER_CONTEXT': 'desktop-linux'})
+        self.assertEqual(outcome.code, 0, outcome.stderr)
+        first = next(index for index, call in enumerate(outcome.calls) if call[:1] == ['docker'] and call[1] in DAEMON)
+        self.assertTrue(all(call[:2] == ['docker', 'context'] for call in outcome.calls[:first]))
+        for call, env in list(zip(outcome.calls, outcome.recorder.envs))[first:]:
+            if call[:2] == ['docker', 'context']:
+                continue
+            with self.subTest(call=call[:3]):
+                self.assertEqual(env.get('DOCKER_HOST'), 'npipe:////./pipe/dockerDesktopLinuxEngine')
+                self.assertNotIn('DOCKER_CONTEXT', env)
+        for argv in (('stop',), ('logs',), ('verify',)):
+            with self.subTest(argv=argv):
+                outcome, _ = self.windows(*argv)
+                self.assertEqual(outcome.code, 0, outcome.stderr)
+                pinned = [env.get('DOCKER_HOST') for call, env in zip(outcome.calls, outcome.recorder.envs)
+                          if call[:2] != ['docker', 'context']]
+                self.assertTrue(pinned)
+                self.assertEqual(set(pinned), {'npipe:////./pipe/dockerDesktopLinuxEngine'})
+
+    def test_a_selection_that_changes_during_the_daemon_checks_changes_nothing(self):
+        def switched(name, count):
+            return 'npipe:////./pipe/dockerDesktopLinuxEngine' if count == 1 else 'npipe:////./pipe/other_engine'
+        for argv in (('run',), ('run', '--fresh')):
+            with self.subTest(argv=argv):
+                outcome, _ = self.windows(*argv, existing=bool(argv[1:]), endpoints=switched)
+                self.assertEqual(outcome.code, 1)
+                self.assertIn('Docker endpoint selection changed', outcome.stderr)
+                self.assertLessEqual({call[2] for call in outcome.calls if call[:2] == COMPOSE}, {'version'})
+                self.assertLessEqual({call[1] for call in outcome.calls if call[0] == 'docker'},
+                                     {'context', 'info', 'version', 'network', 'compose'})
+                self.assertNotIn(['network.py', 'select'], [call[:2] for call in outcome.calls])
+                self.assertNotDiscovered(outcome)
+
+    def test_elevated_run_and_pin_are_refused_before_anything_happens(self):
+        for argv in (('run',), ('run', '--fresh', '--direct'), ('run', '--resume'), ('pin',), ('pin', '--refresh')):
+            with self.subTest(argv=argv):
+                outcome, platform = self.windows(*argv, platform=FakeWindowsPlatform(elevated=True), existing=True)
+                self.assertEqual((outcome.code, outcome.calls), (1, []))
+                self.assertIn('elevated', outcome.stderr)
+                self.assertIn('Belonging to the Administrators group is fine', outcome.stderr)
+                self.assertEqual(platform.required, [])
+        # Help, teardown and read-only diagnosis stay available.
+        self.assertEqual(self.windows('run', '--help', platform=FakeWindowsPlatform(elevated=True))[0].calls, [])
+        self.assertEqual(self.windows('pin', '--help', platform=FakeWindowsPlatform(elevated=True))[0].calls,
+                         [['pin.py', '--help']])
+        for argv in (('stop',), ('logs',), ('verify',)):
+            with self.subTest(argv=argv):
+                self.assertEqual(self.windows(*argv, platform=FakeWindowsPlatform(elevated=True))[0].code, 0)
+
+    def test_an_unsupported_host_or_checkout_is_refused_before_anything_happens(self):
+        problem = 'this checkout is not a private checkout: (test)'
+        for argv in (('run',), ('run', '--fresh'), ('pin',)):
+            with self.subTest(argv=argv):
+                outcome, platform = self.windows(*argv, platform=FakeWindowsPlatform(host_problem=problem), existing=True)
+                self.assertEqual((outcome.code, outcome.calls), (1, []))
+                self.assertIn(problem, outcome.stderr)
+                self.assertEqual(platform.required, [argv[0]])
+                self.assertFalse((self.root / '.runtime').exists())
+        # Teardown does not depend on the checkout assessment.
+        outcome, platform = self.windows('stop', platform=FakeWindowsPlatform(host_problem=problem))
+        self.assertEqual((outcome.code, platform.required), (0, []))
+
+    def test_messages_name_the_commands_as_windows_runs_them(self):
+        text = 'Run ./run.sh --fresh, then ./stop.sh; ./verify.sh, ./logs.sh 20 and ./pin.sh --refresh. ' \
+               'Usage: python3 scripts/safebrowse.py run'
+        self.assertEqual(ws.native_command_text(text),
+                         'Run .\\safebrowse.ps1 run --fresh, then .\\safebrowse.ps1 stop; .\\safebrowse.ps1 verify, '
+                         '.\\safebrowse.ps1 logs 20 and .\\safebrowse.ps1 pin --refresh. '
+                         'Usage: <python.exe> scripts\\safebrowse.py run')
+        outcome = self.invoke('run', existing=True)
+        self.assertIn(said('Use --resume'), outcome.stderr)
+        self.assertEqual('./run.sh' in self.invoke('--help').stdout, not WINDOWS)
+
+    @unittest.skipUnless(WINDOWS, 'the real Windows checks')
+    def test_the_real_checks_accept_a_private_checkout_and_refuse_one_others_can_change(self):
+        platform = safebrowse.WindowsPlatform()
+        host = safebrowse.Host(session=safebrowse.Session(root=self.root), run=Recorder(), environ={}, platform=platform)
+        self.assertIsInstance(platform.elevated(), bool)
+        platform.require_host(host, 'run')       # a private fixture checkout passes
+        fixture_paths.icacls(self.root, '/grant', '*S-1-5-32-545:(OI)(CI)(M)')
+        with self.assertRaises(safebrowse.Fatal) as caught:
+            platform.require_host(host, 'run')
+        self.assertIn('is not a private checkout', str(caught.exception))
+        self.assertIn('S-1-5-32-545', str(caught.exception))
+
+
 class TeardownTests(LauncherCase):
     def test_teardown_does_not_require_a_credentials_file(self):
         (self.root / '.env').unlink()
@@ -1261,7 +1932,7 @@ class TeardownTests(LauncherCase):
         self.assertEqual(outcome.recorder.env_of(DOWN)['SANDBOX_PASSWORD'], 'unused-for-teardown')
         self.assertEqual(self.others(outcome), [DOWN])
         self.assertEqual(outcome.desktop.requests, [])
-        self.assertEqual((self.root / '.env').read_text(), CREDENTIALS)
+        self.assertEqual((self.root / '.env').read_text(encoding="utf-8"), CREDENTIALS)
 
     def test_failed_teardown_is_not_reported_as_destroyed(self):
         outcome = self.invoke('stop', down_exit=3)
@@ -1331,6 +2002,48 @@ class LogsAndDelegationTests(LauncherCase):
             return subprocess.CompletedProcess(args, 0)
         self.invoke('verify', run=run)
         self.assertEqual(seen, [[sys.executable, str(self.root / 'scripts/verify.py')]])
+
+
+class FixtureContainerCleanupTests(unittest.TestCase):
+    """The container suites' throwaway containers are removed with their anonymous volumes (a recorded docker CLI)."""
+
+    def test_anonymous_volumes_are_removed_with_the_container_and_named_ones_are_not_reported(self):
+        volumes = {'anon1': '{"com.docker.volume.anonymous":""}', 'named': '{}', 'anon2': '{"com.docker.volume.anonymous":""}'}
+        mounts = {'with-volumes': 'anon1 named anon2 ', 'plain': ''}
+        calls, kept = [], {'anon2'}   # a removal that leaves one anonymous volume behind is reported
+
+        def docker(*args, env=None, check=True, **_):
+            calls.append(args)
+            if args[1] == 'inspect':
+                found = args[-1] in mounts
+                return subprocess.CompletedProcess(args, 0 if found else 1, mounts.get(args[-1], ''), '')
+            if args[1:3] == ('volume', 'inspect'):
+                name = args[-1]
+                if '--format' in args:
+                    return subprocess.CompletedProcess(args, 0, volumes[name], '')
+                return subprocess.CompletedProcess(args, 0 if name in kept else 1, '', '')
+            return subprocess.CompletedProcess(args, 0, '', '')
+        with patch.object(fixture_paths, 'command', docker):
+            left = fixture_paths.remove_containers('with-volumes', 'plain', 'absent')
+        self.assertEqual(left, ['anon2'])
+        removals = [call for call in calls if call[1] == 'rm']
+        self.assertEqual(removals, [('docker', 'rm', '--force', '--volumes', 'with-volumes'),
+                                    ('docker', 'rm', '--force', '--volumes', 'plain')])   # an absent one is skipped
+
+    def test_the_container_suites_never_remove_a_container_without_its_anonymous_volumes(self):
+        import re
+        removal = re.compile(r"""docker['"]?,?\s*\(?['"]rm['"]""")   # docker("rm", ...) and command("docker", "rm", ...)
+        found = 0
+        for suite in ('integration.py', 'integration_vpn.py', 'cli_integration.py', 'windows_smoke.py'):
+            source = (ROOT / 'tests' / suite).read_text(encoding='utf-8')
+            for line in source.splitlines():
+                if removal.search(line):
+                    found += 1
+                    with self.subTest(suite=suite, line=line.strip()):
+                        self.assertIn('--volumes', line)
+        source = (ROOT / 'tests/fixture_paths.py').read_text(encoding='utf-8')
+        self.assertTrue('"docker", "rm", "--force", "--volumes"' in source, 'remove_containers must pass --volumes')
+        self.assertGreaterEqual(found, 1)   # windows_smoke's own removal; the others go through remove_containers
 
 
 if __name__ == '__main__':

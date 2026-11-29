@@ -6,9 +6,14 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(ROOT / "scripts"))
+import windows_support  # noqa: E402  (where docker is started from; harmless to import on other platforms)
+
 # (repository, the one file that references it, directive, the tag a refresh resolves).
 # These are the images SafeBrowse pins. scripts/verify.py fails if a file in SOURCES has an
 # image reference, in a form REFERENCE reads, that is not listed here, or if PINS.txt disagrees.
@@ -32,12 +37,13 @@ DIGEST = r"@sha256:[0-9a-f]{64}"
 
 def resolve(repo, refresh, tag="latest"):
     name = repo + ":" + tag
+    docker = windows_support.host_executable("docker")  # on Windows an absolute path, never the current directory's
     if refresh:
         print("Refreshing " + name, flush=True)
-        subprocess.run(["docker", "pull", name], check=True)
-    result = subprocess.run(["docker", "image", "inspect", name], check=True,
-                            capture_output=True, text=True)
-    refs = json.loads(result.stdout)[0].get("RepoDigests") or []
+        subprocess.run([docker, "pull", name], check=True)
+    result = subprocess.run([docker, "image", "inspect", name], check=True, capture_output=True,
+                            stdin=subprocess.DEVNULL)
+    refs = json.loads(result.stdout.decode("utf-8"))[0].get("RepoDigests") or []
     matches = [r for r in refs if re.fullmatch(re.escape(repo) + DIGEST, r)]
     if len(matches) != 1:
         raise ValueError("Expected exactly one digest for " + name)
@@ -80,7 +86,7 @@ def pin(root, refresh):
     # Network/inspection/parsing failures leave all original files untouched.
     names = list(dict.fromkeys([name for _, name, _, _ in IMAGES] + ["PINS.txt"]))
     original = {name: (root / name).read_bytes() for name in names}
-    updated = {name: data.decode() for name, data in original.items()}
+    updated = {name: data.decode("utf-8") for name, data in original.items()}
     refs = []
     for repo, name, directive, tag in IMAGES:
         ref = resolve(repo, refresh, tag)
@@ -93,7 +99,7 @@ def pin(root, refresh):
         for name, text in updated.items():
             with tempfile.NamedTemporaryFile(dir=root, prefix=".pin-", delete=False) as f:
                 staged[name] = Path(f.name)
-                f.write(text.encode())
+                f.write(text.encode("utf-8"))  # bytes exactly as edited: LF stays LF on every platform
             os.chmod(staged[name], (root / name).stat().st_mode & 0o777)
         for name, path in staged.items():
             if (root / name).read_bytes() != original[name]:

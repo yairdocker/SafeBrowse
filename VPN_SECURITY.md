@@ -11,11 +11,12 @@ they were measured in the environment named in [Observed results](#observed-resu
 | | State |
 |---|---|
 | VPN mode on macOS + Docker Desktop, against a controlled WireGuard peer | observed |
-| VPN mode against a real Mullvad server | **NOT VERIFIED** |
+| VPN mode against a real Mullvad server | **NOT VERIFIED**. [Live verification procedure](#live-mullvad-verification) |
 | VPN mode on GitHub-hosted Ubuntu 24.04 (x86_64), against a controlled peer | All 162 VPN checks passed on 21 November 2026. [Hosted evidence](#on-a-github-hosted-linux-runner) |
 | VPN mode on stock Ubuntu 24.04 arm64, against a controlled peer | All 162 VPN checks passed on 21 November 2026. [Stock-host evidence](#on-stock-ubuntu-2404-arm64) |
 | VPN mode on stock Ubuntu 24.04 x86_64, against a controlled peer | All 162 VPN checks passed on 22 November 2026 (Melbourne). [Stock x86_64 evidence](#on-stock-ubuntu-2404-x86_64) |
-| Direct mode | unchanged; still the default |
+| Windows 11 x64 + Docker Desktop WSL 2, against a controlled peer | Provisional. Earlier candidates passed on one machine. [Windows evidence](WINDOWS_WORK.md#previous-test-results) |
+| Direct mode | Default |
 
 The tested stock Ubuntu 24.04 arm64 and x86_64 configurations passed the native
 Linux release gate. [Host baselines and suite results](LINUX_SECURITY.md#release-gate-for-native-linux)
@@ -43,15 +44,26 @@ Linux release gate. [Host baselines and suite results](LINUX_SECURITY.md#release
    and download one `.conf` file. Leave the kill-switch option **off**: it adds
    `PostUp` and `PreDown` commands, and SafeBrowse rejects any file that
    contains commands. Do not use multihop.
-2. Keep the file somewhere private (`chmod 600` is sensible).
+2. Keep the file somewhere private. On macOS and Linux, use `chmod 600`. On
+   Windows, restrict its permissions to your account and trusted system
+   accounts. SafeBrowse reports broader read access and leaves the file
+   unchanged.
 3. Start a session:
 
 ```bash
 ./run.sh --vpn mullvad --vpn-config ~/mullvad/se-got-wg-001.conf --url https://example.com/
 ```
 
-The file is read, checked and left exactly as it was. Never paste keys into a
-chat, an issue or a command line; SafeBrowse only ever takes a path.
+For a Windows candidate, use native Windows Python from the private
+checkout described in the [Windows setup](README.md#windows).
+
+```powershell
+& $Python scripts\safebrowse.py run --vpn mullvad --vpn-config "$Config" --url https://example.com/
+```
+
+Set `$Config` to the path of your export. The file is read, checked and left
+exactly as it was. Give SafeBrowse the path and keep the keys out of chat,
+issues and command lines.
 
 Each file names one server. SafeBrowse connects to that literal address and
 never looks servers up, picks one, or switches. To use another server, export
@@ -315,7 +327,9 @@ same namespace.
   optional.
 - `PreUp`, `PostUp`, `PreDown`, `PostDown`, includes, and every directive not
   listed here are rejected. Nothing from the file is ever executed.
-- Symbolic links, directories, devices and pipes are rejected as the path.
+- Symbolic links, directories, devices and pipes are rejected as the path. On
+  Windows the path must be on a local drive. Junctions and other reparse
+  points, including cloud-only placeholders, are refused.
 
 What the VPN container receives is a new, minimal file generated from those
 values, not your file.
@@ -325,7 +339,7 @@ values, not your file.
 | | |
 |---|---|
 | Your file | Read once per launch that names it. Never modified, moved or deleted. |
-| Generated configuration | `.runtime/vpn/<session>/wg0.conf`, mode 0600, in directories of mode 0700, created exclusively. Ignored by Git; outside the Docker build context. |
+| Generated configuration | `.runtime/vpn/<session>/wg0.conf` is created exclusively and excluded from Git and the Docker build context. macOS and Linux use mode 0600 in directories of mode 0700. On Windows, new files and directories receive a protected DACL that grants access only to the current user and SYSTEM. |
 | Generated firewall rules | `.runtime/vpn/<session>/post-rules.txt`, same protection. Contains the endpoint, no key. |
 | In Docker | Mounted read-only into the VPN container only. Never in an environment variable, a command-line argument, a label, an image, or anything SafeBrowse prints. |
 | Fingerprint | The SHA-256 of the generated configuration, as the label `safebrowse.vpn-config-sha256` on all four containers. A hash of the file, not its contents. |
@@ -338,7 +352,7 @@ checkout is renamed, moved or copied, `--fresh` can find the old containers
 still there. It then refuses, removes neither them nor their configuration, and
 says how to remove them.
 
-**Storage boundary.** The checkout directory is taken as given. Below it,
+**Storage boundary on macOS and Linux.** Below the checkout,
 `.runtime`, `.runtime/vpn` and the session directory are each checked before
 anything is read, written or deleted through them: not a symbolic link (dangling
 or not), a directory, owned by you, not writable by others (`.runtime`) or not
@@ -348,6 +362,16 @@ repaired or re-permissioned; an unsafe path is reported and left alone. On
 macOS and Linux each directory is opened once and later steps are made relative
 to that open directory, without following links, so a path swapped afterwards
 is not followed.
+
+**Storage boundary on Windows.** The checkout and its parents must be on
+local NTFS. Only the current user, SYSTEM, Administrators and TrustedInstaller
+may own or hold replacement rights over those directories. Generated secrets
+go into directories checked through open handles. The store refuses reparse
+points and generated files with multiple hard links. The launcher also checks
+checkout integrity before `run`. See the [Windows setup](README.md#windows).
+In the earlier Windows runs, Docker Desktop presented the read-only bind
+mount as mode 0777 inside the VPN container. The host DACL and exclusive
+mount into the VPN container provide the boundary in that setup.
 
 **Reuse.** `--resume` and `--fresh` without `--vpn-config` read the stored file
 and compare its SHA-256 with the fingerprint on the session's containers. They
@@ -455,6 +479,37 @@ is already compromised.
 
 Routine verification only reads. It never stops a tunnel or changes a rule.
 
+## Live Mullvad verification
+
+Use a disposable guest or a dedicated local Docker daemon with no running
+SafeBrowse session. The launcher uses fixed container and network names and
+localhost port 3011, so a separate checkout on the same daemon is insufficient.
+Use the [private single-server export](#setting-it-up-from-a-mullvad-export)
+and keep it outside the checkout. These commands are for macOS and Linux.
+
+1. Start a VPN session with `./run.sh --vpn mullvad --vpn-config "$mullvad_config"`
+   using the export's path. Open Mullvad's connection check inside SafeBrowse
+   Firefox and record whether it identifies a Mullvad exit. Compare the result
+   privately with the host's egress before and during the session. Run
+   `./verify.sh --wait-browser` and record its exit code.
+2. On that disposable session, start a bounded capture on `egr0` in the
+   `safebrowse-vpn` namespace before testing route loss. Verify that a fresh
+   proxied request to a benign test destination succeeds before the fault.
+   Temporarily remove the tunnel default route in that namespace and confirm
+   the probe would now select `egr0`. Probe again with a unique URL. Require
+   the request to fail, the `SAFEBROWSE_OUTPUT` DROP counter to rise, and all
+   recorded outbound non-ARP traffic to match UDP to the configured peer IP
+   and port. Require a clean capture stop, zero reported kernel drops and
+   matching captured and decoded counts. Keep host networking and firewall
+   rules in place. An unexercised fault or an incomplete capture leaves the
+   route-loss check inconclusive.
+3. Restore the route and require a fresh request and the verifier to pass
+   again. End the disposable session with `./stop.sh`. Record the tested
+   platform, revision, verification outcomes, counter delta, capture counts
+   and recovery result. Keep the account number, export, generated files,
+   launcher output and raw captures private. The launcher prints a desktop
+   password. CI continues to use a controlled peer and generated keys.
+
 ## Observed results
 
 Environment: macOS 26.5.2, Apple Silicon, Docker Desktop (Engine 29.9.2, Compose
@@ -475,7 +530,7 @@ The current packet classification rules are under
 | Direct TCP from the browser, IPv6, auxiliary ports, a host on the egress bridge, Docker's resolver | All blocked. |
 | Tunnel that cannot connect | Launch failed; gateway and browser never started; nothing arrived anywhere. |
 | Route loss, with an open connection and new ones | Kernel chose the ordinary route; only WireGuard left the interface; DROP counter rose. |
-| Interface removal, server outage | Blocked, then recovered in place; rules unchanged. |
+| Interface removal, server outage | Blocked, then recovered in place. The stock Ubuntu and hosted runs used a stopped and restarted fixture peer. |
 | VPN container restart, stop/start, recreation | Fail closed; verification and resume rejected each. |
 | Mode changes, missing and damaged stored configuration | As described under [Commands](#commands). |
 | Stored configuration with a valid but different `Endpoint` | `--fresh` and `--resume` refused; session untouched. |
@@ -563,14 +618,17 @@ The route-loss pcap has SHA-256
 `tests/integration_vpn.py` keeps a separate capture, a *window*, for each
 scenario: normal operation; secret handling and resume; route loss; route
 restoration; interface removal and reconnect; peer outage; peer recovery; after
-restart; and the positive control. A window is recording before its traffic or
-fault begins, and the next window is recording before the last one is stopped,
-so no packet falls between two windows. Each is stopped, copied out and decoded
-before its container is removed.
+restart. The suite also runs a positive control. It starts recording before each
+scenario's traffic or fault. Adjacent windows can overlap. Each is stopped,
+copied out and decoded before its container is removed. The current outage
+fixture temporarily blocks WireGuard packets in the controlled peer's
+namespace and keeps its process running. Recovery checks that traffic
+returns in place after those rules are removed.
 
 The suite logs confirmed inbound IPv6 router solicitations and, only during
 peer recovery, confirmed inbound IPv4 ICMP port-unreachable replies from the
-peer. Both have separate counts. Every other non-ARP packet must be WireGuard
+peer when a restarted fixture provides its measured MAC. Both have separate
+counts. Every other non-ARP packet must be WireGuard
 traffic between the VPN container and its peer. A regular window needs at least
 one WireGuard packet even when it contains either kind of ICMP. The *after
 restart* window may be quiet. The positive control requires the observer to
@@ -610,6 +668,12 @@ rejected both replies and passed its separate route-loss check.
   for line. Such a capture is kept, recorded as `incomplete` or `unverified`,
   and never read as an empty capture, including in a window that may be quiet.
 - A run that would end with a window opened and never checked fails.
+
+These checks verify that the saved file is whole and agrees with tcpdump's
+counters. The verdict applies to the recorded packets. Equal counters and
+overlapping windows cannot establish that every relevant packet reached the
+capture. Each manifest and `run.json` record saved-file integrity and
+traffic coverage separately.
 
 When a window is rejected, the suite prints, before it fails: the window and
 interface; how many packets were decoded and how many rejected; the fixture's
@@ -661,9 +725,16 @@ control rejected. A leak injected on purpose into a temporary copy of the suite
 was reported packet by packet, with the capture and the fixture's state kept,
 before that copy failed as it should.
 
+Earlier Windows candidates used a controlled WireGuard peer on one Windows
+11 x64 host with Docker Desktop's WSL 2 backend. One candidate passed the
+full VPN suite. A later candidate passed the targeted capture-export VPN
+run. These results apply to the revisions tested.
+[Windows evidence](WINDOWS_WORK.md#previous-test-results)
+
 ## Not verified
 
-- A real Mullvad account, server or exported file. No account was created or used.
+- Live use with a real Mullvad account, server and export.
+  [Live verification procedure](#live-mullvad-verification)
 - VPN operation on native Linux hosts outside the tested configurations,
   including kernel WireGuard availability and Gluetun's ability to read the
   mode-0600 configuration through a bind mount.

@@ -16,7 +16,12 @@ import os
 from pathlib import Path
 import re
 import stat
+import sys
 from typing import NamedTuple
+
+import windows_support  # Windows storage operations; importing it elsewhere is harmless
+
+WINDOWS = sys.platform == "win32"
 
 SIZE_LIMIT = 65536
 SESSION = re.compile(r"[0-9a-f]{16}")
@@ -277,6 +282,8 @@ def environment(tunnel, directory):
 # ---------------------------------------------------------------------------
 def read_source(path):
     """(text, notices) from a regular file. Links, devices and pipes are refused; the file is not changed."""
+    if WINDOWS:
+        return read_source_windows(path)
     path = Path(path)
     try:
         if stat.S_ISLNK(os.lstat(path).st_mode):
@@ -311,6 +318,36 @@ def read_source(path):
     return text, notices
 
 
+def read_source_windows(path):
+    """read_source on Windows: the export is opened without following a link and read through that one handle.
+
+    Its permissions are read from its security descriptor and reported, never changed.
+    """
+    try:
+        data, exposures = windows_support.read_input_file(path, max_size=SIZE_LIMIT)
+    except windows_support.WindowsSecurityError as error:
+        problems = {"link": "the configuration path is a symbolic link or junction; give the path of the file itself.",
+                    "reparse": "the configuration file is a reparse point (for example a cloud-only placeholder); copy "
+                               "it to an ordinary local folder and give that path.",
+                    "not-regular": "the configuration path is not a regular file.",
+                    "too-large": "the file is too large to be a WireGuard configuration."}
+        if error.reason in problems:
+            raise ConfigError(problems[error.reason]) from None
+        raise ConfigError("the configuration file could not be opened as a regular file on a local drive "
+                          "(network, UNC and device paths are not read).") from None
+    except OSError:
+        raise ConfigError("the configuration file could not be opened as a regular file.") from None
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ConfigError("the configuration file is not text.") from None
+    notices = ()
+    if exposures:
+        notices = ("your WireGuard file is readable by other users of this computer (its permissions grant read "
+                   "access beyond you, SYSTEM and Administrators); SafeBrowse did not change it",)
+    return text, notices
+
+
 # ---------------------------------------------------------------------------
 # Generated files live in <root>/.runtime/vpn/<session>/. The checkout root is the
 # trusted starting point; every directory below it is checked before anything is
@@ -333,9 +370,13 @@ def unsafe(label, problem):
 
 
 def acceptable(label, status, private):
-    """Refuse an object owned by someone else, or one other users could change (or, if private, read)."""
+    """Refuse an object owned by someone else, or one other users could change (or, if private, read).
+
+    POSIX only. Windows storage is checked through security descriptors (WindowsDirectory);
+    a platform with neither ownership nor descriptors is refused, never trusted.
+    """
     if OWNER is None:
-        return
+        raise unsafe(label, "cannot be checked for ownership and permissions on this platform")
     if status.st_uid != OWNER():
         raise unsafe(label, "belongs to another user")
     if stat.S_IMODE(status.st_mode) & (0o077 if private else 0o022):
@@ -388,8 +429,79 @@ class Directory:
         return os.listdir(self.path if self.handle is None else self.handle)
 
 
+# Windows: the same contract through security descriptors and directory handles (windows_support.StoreDirectory).
+WINDOWS_PROBLEMS = {"link": "is a symbolic link or junction", "reparse": "is a reparse point, not an ordinary entry",
+                    "not-directory": "is not a directory", "not-regular": "is not a regular file",
+                    "links": "has more than one hard link", "owner": "belongs to another user",
+                    "changed": "changed while it was being checked"}
+
+
+def windows_problem(error, private):
+    if error.reason == "exposed":
+        return "can be read or changed by other users" if private else "can be changed by other users"
+    return WINDOWS_PROBLEMS.get(error.reason, "could not be checked")
+
+
+def denied(label):
+    """Windows refused to create a storage directory; SafeBrowse never changes permissions to get past that."""
+    return StorageError(f"{label} could not be created: Windows denied access (error 5). "
+                        "SafeBrowse keeps generated VPN secrets under .runtime/vpn and does not change permissions. "
+                        "Check that you can create folders there (and that no deny entry blocks you), then retry.")
+
+
+class WindowsDirectory:
+    """A checked directory held open on Windows: the operations of Directory, relative to its handle."""
+
+    def __init__(self, store, label):
+        self.store, self.path, self.label = store, store.path, label
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exception):
+        self.store.close()
+
+    def mkdir(self, name, mode):
+        try:
+            self.store.create_directory(name)  # exclusive, and always with the private descriptor on Windows
+        except windows_support.CreationDeniedError:
+            raise denied(f"{self.label}/{name}" if self.label else name) from None
+
+    def unlink(self, name):
+        self.store.unlink(name)
+
+    def rmdir(self, name):
+        self.store.rmdir(name)
+
+    def names(self):
+        return self.store.names()
+
+
 def trusted_root(root):
-    """The checkout itself, or None when it does not exist. It is the one path taken as given."""
+    """The checkout itself, or None when it does not exist. It is the one path taken as given.
+
+    On Windows "as given" still means no link or junction on the way, a local NTFS volume,
+    and no directory from the volume root down to it that an account other than you,
+    SYSTEM, Administrators or TrustedInstaller owns or could replace (StoreDirectory.open).
+    Whether others may add entries to the checkout is not decided here. The stricter test is
+    windows_check.check_checkout_integrity, which the launcher runs for run and pin (not for
+    stop); nothing here depends on it, because .runtime and the VPN directories below have
+    their own stricter checks (enter()) and added entries cannot replace them.
+    """
+    if WINDOWS:
+        try:
+            found = windows_support.StoreDirectory.open(root)
+        except windows_support.InsecurePermissionsError:
+            raise StorageError("the SafeBrowse directory, or a directory above it, is owned by or can be deleted, "
+                               "renamed or re-permissioned by accounts other than you, SYSTEM, Administrators and "
+                               "TrustedInstaller, so VPN secrets cannot be kept in it safely. SafeBrowse will not read, "
+                               "write or delete anything through that path. Use a private checkout; "
+                               "scripts\\windows_check.py names the accounts.") from None
+        except OSError:
+            raise StorageError("the SafeBrowse directory could not be opened as an ordinary directory on a local NTFS "
+                               "drive, so its VPN storage cannot be checked. SafeBrowse will not read, write or delete "
+                               "anything through that path.") from None
+        return None if found is None else WindowsDirectory(found, "")
     try:
         handle = os.open(root, os.O_RDONLY | os.O_DIRECTORY) if ANCHORED else None
         if not ANCHORED and not os.path.isdir(root):
@@ -409,6 +521,16 @@ def enter(parent, name, private, create=False):
     is repaired: permissions are never changed on something that failed a check.
     """
     label = f"{parent.label}/{name}" if parent.label else name
+    if isinstance(parent, WindowsDirectory):
+        try:
+            found = parent.store.child(name, private=private, create=create)
+        except windows_support.WindowsSecurityError as error:
+            raise unsafe(label, windows_problem(error, private)) from None
+        except windows_support.CreationDeniedError:
+            raise denied(label) from None
+        except OSError:
+            raise unsafe(label, "could not be opened as a directory") from None
+        return None if found is None else WindowsDirectory(found, label)
     try:
         try:
             found = parent.lstat(name)
@@ -473,6 +595,17 @@ def opened_session(root, session):
 def read_private(directory, name):
     """The bytes of one generated file, read through the checked directory; never more than SIZE_LIMIT."""
     label = f"{directory.label}/{name}"
+    if isinstance(directory, WindowsDirectory):
+        try:
+            return directory.store.read_private(name, SIZE_LIMIT)
+        except FileNotFoundError:
+            raise ConfigError("the session's generated configuration is missing.") from None
+        except windows_support.WindowsSecurityError as error:
+            if error.reason == "too-large":
+                raise ConfigError("the session's generated configuration has been altered.") from None
+            raise unsafe(label, windows_problem(error, True)) from None
+        except OSError:
+            raise unsafe(label, "could not be read") from None
     try:
         found = directory.lstat(name)
     except FileNotFoundError:
@@ -508,6 +641,10 @@ def read_private(directory, name):
 def write_private(directory, name, text):
     """Create or replace one 0600 file inside a checked directory, never exposing a partial or wider-mode version."""
     temporary = "." + name + ".new"
+    if isinstance(directory, WindowsDirectory):
+        # The private descriptor at creation, written and then renamed through the temporary file's own handle.
+        directory.store.write_private(name, temporary, text.encode("ascii"))
+        return
     with contextlib.suppress(FileNotFoundError):
         directory.unlink(temporary)
     descriptor = directory.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -542,6 +679,8 @@ def stage(root, session, tunnel):
     """
     valid_session(session)
     with opened_store(root, create=True) as storage:
+        if storage is None:  # only when the checkout itself is missing: creation either succeeds or raises
+            raise StorageError("the SafeBrowse directory does not exist, so VPN storage cannot be created in it.")
         storage.mkdir(session, 0o700)  # FileExistsError if it exists, whatever it is
         try:
             with enter(storage, session, private=True) as directory:
@@ -649,6 +788,14 @@ def sessions(root):
         for session in found:
             with enter(storage, session, private=True) as directory:
                 for name in GENERATED:
+                    if isinstance(directory, WindowsDirectory):
+                        try:
+                            directory.store.inspect(name)
+                        except windows_support.WindowsSecurityError as error:
+                            raise unsafe(f"{directory.label}/{name}", windows_problem(error, True)) from None
+                        except OSError:
+                            raise unsafe(f"{directory.label}/{name}", "could not be examined") from None
+                        continue
                     try:
                         status = directory.lstat(name)
                     except FileNotFoundError:
