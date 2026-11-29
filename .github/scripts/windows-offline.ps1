@@ -43,8 +43,8 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hoste
     throw 'This script requires a disposable GitHub-hosted Windows runner.'
 }
 
-$Python = (Get-Command python.exe -CommandType Application).Source
-$Git = (Get-Command git.exe -CommandType Application).Source
+$Python = (Get-Command python.exe -CommandType Application -TotalCount 1).Source
+$Git = (Get-Command git.exe -CommandType Application -TotalCount 1).Source
 $pwsh = Join-Path $PSHOME 'pwsh.exe'
 $name = 'sbci' + [Guid]::NewGuid().ToString('N').Substring(0, 4)
 $password = ConvertTo-SecureString ([Guid]::NewGuid().ToString('N') + '!Aa01') -AsPlainText -Force
