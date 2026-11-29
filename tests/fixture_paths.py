@@ -402,3 +402,47 @@ def icacls(path, *arguments):
                             stdin=subprocess.DEVNULL)
     if result.returncode:
         raise RuntimeError(f"icacls {arguments} failed with exit {result.returncode}")
+
+
+def set_fixture_dacl(path, sddl):
+    """Set the DACL of one Windows fixture without propagating changes to its children."""
+    import ctypes
+    from ctypes import wintypes
+
+    set_security = ctypes.WinDLL("advapi32", use_last_error=True).SetFileSecurityW
+    set_security.argtypes = wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p
+    set_security.restype = wintypes.BOOL
+    security = windows_support._SecurityAttributes(sddl[sddl.index("D:"):])
+    with security:
+        if not set_security(str(path), 0x4, security.descriptor):  # DACL_SECURITY_INFORMATION
+            raise ctypes.WinError(ctypes.get_last_error(), "SetFileSecurityW")
+
+
+def add_fixture_ace(path, ace):
+    """Prepend one explicit ACE and return the original descriptor for restoration."""
+    before = windows_support.security_descriptor_sddl(path)
+    dacl = before[before.index("D:"):]
+    start = dacl.find("(")
+    if start < 0:
+        start = len(dacl)
+    set_fixture_dacl(path, dacl[:start] + ace + dacl[start:])
+    return before
+
+
+def deny_fixture_access(test, path, mask):
+    """Deny the test user one operation and restore the original inherited and explicit ACEs."""
+    user = windows_support.current_user_sid()
+    before = add_fixture_ace(path, f"(D;;0x{mask:x};;;{user})")
+
+    def restore():
+        set_fixture_dacl(path, before)
+        restored = windows_support._descriptor_from_sddl(windows_support.security_descriptor_sddl(path))
+        original = windows_support._descriptor_from_sddl(before)
+        test.assertEqual(restored, original, "DACL was not restored")
+
+    test.addCleanup(restore)
+    after = windows_support.security_descriptor_sddl(path)
+    test.assertEqual(windows_support._descriptor_from_sddl(after).aces[0],
+                     windows_support.Ace(windows_support.ACCESS_DENIED_ACE_TYPE, 0, mask, user),
+                     f"deny ACE not first or not as expected; DACL before {before}, after {after}")
+    return before, after

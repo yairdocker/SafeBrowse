@@ -33,6 +33,7 @@ jobs:
   windows-offline:
     runs-on: windows-2025
     strategy:
+      fail-fast: false
       matrix:
         python: ['3.12', '3.14']
     steps:
@@ -44,14 +45,10 @@ jobs:
           python-version: ${{ matrix.python }}
       - name: Offline failure-path regressions (native Windows)
         shell: pwsh
-        # pwsh does not stop on a failing native command, and the step's status is the last command's:
-        # every command's status is checked, so a later success cannot hide an earlier failure.
         run: |
-          python -c "import sys, platform; assert sys.platform == 'win32' and platform.python_implementation() == 'CPython', sys.version"
+          & .github/scripts/windows-offline.ps1
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python -m unittest discover -s tests -v
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-      - name: Readiness report (diagnostic only; Docker is not available here)
+      - name: Readiness report (diagnostic only; hosted Windows)
         if: always()
         shell: pwsh
         run: |

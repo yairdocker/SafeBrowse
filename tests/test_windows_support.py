@@ -35,6 +35,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import fixture_paths
+
 ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -109,11 +111,6 @@ if WINDOWS:
     _DuplicateTokenEx = _function(_advapi32, "DuplicateTokenEx", wintypes.BOOL, wintypes.HANDLE, wintypes.DWORD,
                                   ctypes.c_void_p, ctypes.c_int, ctypes.c_int, _HANDLE_P)
     _ConvertStringSidToSidW = _function(_advapi32, "ConvertStringSidToSidW", wintypes.BOOL, wintypes.LPCWSTR, _VOID_P)
-    _ConvertStringSecurityDescriptorToSecurityDescriptorW = _function(
-        _advapi32, "ConvertStringSecurityDescriptorToSecurityDescriptorW", wintypes.BOOL, wintypes.LPCWSTR,
-        wintypes.DWORD, _VOID_P, ctypes.POINTER(wintypes.ULONG))
-    _SetFileSecurityW = _function(_advapi32, "SetFileSecurityW", wintypes.BOOL, wintypes.LPCWSTR, wintypes.DWORD,
-                                  ctypes.c_void_p)
     _GetNamedSecurityInfoW = _function(_advapi32, "GetNamedSecurityInfoW", wintypes.DWORD, wintypes.LPCWSTR, ctypes.c_int,
                                        wintypes.DWORD, _VOID_P, _VOID_P, _VOID_P, _VOID_P, _VOID_P)
     _AccessCheck = _function(_advapi32, "AccessCheck", wintypes.BOOL, ctypes.c_void_p, wintypes.HANDLE, wintypes.DWORD,
@@ -161,20 +158,6 @@ if WINDOWS:
             for pointer in (*sids, descriptor):
                 if pointer.value:
                     _LocalFree(pointer)
-
-    def add_ace(path, ace):
-        """Put one explicit ACE first in a fixture's DACL (SetFileSecurityW: no propagation)."""
-        sddl = ws.security_descriptor_sddl(path)
-        dacl = sddl[sddl.index("D:"):]
-        start = dacl.index("(") if "(" in dacl else len(dacl)
-        new = dacl[:start] + ace + dacl[start:]
-        descriptor = ctypes.c_void_p()
-        _check(_ConvertStringSecurityDescriptorToSecurityDescriptorW(new, 1, ctypes.byref(descriptor), None),
-               "ConvertStringSecurityDescriptorToSecurityDescriptorW")
-        try:
-            _check(_SetFileSecurityW(str(path), 0x4, descriptor), "SetFileSecurityW")  # DACL_SECURITY_INFORMATION
-        finally:
-            _LocalFree(descriptor)
 
     class _LUID_AND_ATTRIBUTES(ctypes.Structure):
         _fields_ = [("LowPart", wintypes.DWORD), ("HighPart", wintypes.LONG), ("Attributes", wintypes.DWORD)]
@@ -414,7 +397,7 @@ class WindowsDaclTests(unittest.TestCase):
             with self.subTest(right=right):
                 parent = self.base / f"granted {right}"
                 parent.mkdir()
-                add_ace(parent, f"(A;;0x{mask:x};;;{UNRELATED})")
+                fixture_paths.add_fixture_ace(parent, f"(A;;0x{mask:x};;;{UNRELATED})")
                 self.assertIn(UNRELATED, ws.security_descriptor_sddl(parent))
                 target = parent / "secret.env"
                 exposures = [e for e in ws.chain_exposures(parent) if e.sid == UNRELATED]
@@ -436,7 +419,7 @@ class WindowsDaclTests(unittest.TestCase):
     def test_inherited_unrelated_grant_is_traced_to_its_origin(self):
         grandparent = self.base / "grandparent"
         grandparent.mkdir()
-        add_ace(grandparent, f"(A;OICI;FA;;;{UNRELATED})")
+        fixture_paths.add_fixture_ace(grandparent, f"(A;OICI;FA;;;{UNRELATED})")
         child = grandparent / "child"
         child.mkdir()  # inherits the grant
         found = [(e.path, e.rights, e.inherited) for e in ws.chain_exposures(child) if e.sid == UNRELATED]
@@ -454,7 +437,7 @@ class WindowsDaclTests(unittest.TestCase):
     def test_unrelated_sid_on_private_file_is_refused_unchanged(self):
         target = self.base / "granted.env"
         ws.create_private_file(target, SECRET)
-        add_ace(target, f"(A;;0x1200a9;;;{UNRELATED})")
+        fixture_paths.add_fixture_ace(target, f"(A;;0x1200a9;;;{UNRELATED})")
         before = ws.security_descriptor_sddl(target)
         with self.assertRaises(ws.InsecurePermissionsError) as caught:
             ws.read_private_file(target)
@@ -470,8 +453,8 @@ class WindowsDaclTests(unittest.TestCase):
         tool.write_bytes(b"print('fixture')\n")
         env = checkout / ".env"
         ws.create_private_file(env, SECRET)
-        add_ace(tool, f"(A;;0x120116;;;{UNRELATED})")  # FILE_GENERIC_WRITE
-        add_ace(env, f"(A;;0x120089;;;{UNRELATED})")  # FILE_GENERIC_READ
+        fixture_paths.add_fixture_ace(tool, f"(A;;0x120116;;;{UNRELATED})")  # FILE_GENERIC_WRITE
+        fixture_paths.add_fixture_ace(env, f"(A;;0x120089;;;{UNRELATED})")  # FILE_GENERIC_READ
         before = self.snapshot(checkout)
         # With a share-mode-0 handle held, any attempt to open .env for data would fail.
         handle = ws._open(str(env), ws._GENERIC_READ, 0, ws._OPEN_EXISTING, 0)
@@ -684,21 +667,9 @@ class WindowsDaclTests(unittest.TestCase):
         denied.mkdir()
         existing = denied / "state.json"
         existing.write_bytes(b"original\n")
-        before = ws.security_descriptor_sddl(denied)
-        icacls(denied, "/deny", f"*{self.user}:(WD,AD)")
-        self.addCleanup(self.allow_additions, denied, before)  # runs before the fixture is removed
-        after = ws.security_descriptor_sddl(denied)
-        aces = ws._descriptor_from_sddl(after).aces
-        self.assertEqual(aces[0], ws.Ace(ws.ACCESS_DENIED_ACE_TYPE, 0, 0x6, self.user),
-                         f"deny ACE not first or not as expected; DACL before {before}, after {after}")
+        before, after = fixture_paths.deny_fixture_access(self, denied, 0x6)
         self.evidence = {"DACL before deny": before, "DACL after deny": after}
         return denied, existing
-
-    def allow_additions(self, denied, before):
-        icacls(denied, "/remove:d", f"*{self.user}")
-        # icacls also sets the auto-inherited control flag (D:AI); owner and ACEs must match exactly.
-        restored, original = (ws._descriptor_from_sddl(sddl) for sddl in (ws.security_descriptor_sddl(denied), before))
-        self.assertEqual((restored.owner, restored.aces), (original.owner, original.aces), "DACL was not restored")
 
     def assert_additions_denied(self, denied, existing, context):
         operations = {
@@ -1123,18 +1094,7 @@ class StoreDirectoryTests(unittest.TestCase):
         The cleanup is registered before any assertion, so it runs (before the fixture is
         removed) even when the test fails. It checks that the original DACL is back.
         """
-        before = ws.security_descriptor_sddl(directory)
-        icacls(directory, "/deny", f"*{self.user}:(AD)")
-
-        def allow():
-            icacls(directory, "/remove:d", f"*{self.user}")
-            restored = ws._descriptor_from_sddl(ws.security_descriptor_sddl(directory))
-            original = ws._descriptor_from_sddl(before)
-            self.assertEqual((restored.owner, restored.aces), (original.owner, original.aces), "DACL was not restored")
-        self.addCleanup(allow)
-        after = ws.security_descriptor_sddl(directory)
-        self.assertEqual(ws._descriptor_from_sddl(after).aces[0], ws.Ace(ws.ACCESS_DENIED_ACE_TYPE, 0, 0x4, self.user),
-                         f"deny ACE not first or not as expected; DACL before {before}, after {after}")
+        _, after = fixture_paths.deny_fixture_access(self, directory, 0x4)
         return after
 
     def test_denied_creation_raises_access_denied_and_never_reads_as_absent(self):
@@ -1917,8 +1877,8 @@ class WrapperTests(unittest.TestCase):
         result, recorded = self.invoke(*TRICKY)
         self.assertEqual(result.returncode, 0, self.stderr(result))
         self.assertEqual(recorded["argv"], TRICKY)
-        self.assertEqual(Path(recorded["script"]), self.checkout / "scripts/safebrowse.py")
-        self.assertEqual(Path(recorded["cwd"]), self.elsewhere)
+        self.assertTrue(Path(recorded["script"]).samefile(self.checkout / "scripts/safebrowse.py"), recorded["script"])
+        self.assertTrue(Path(recorded["cwd"]).samefile(self.elsewhere), recorded["cwd"])
         self.assertGreaterEqual(tuple(recorded["version"]), (3, 12))
         self.assertNotIn("windowsapps", recorded["executable"].lower())
 

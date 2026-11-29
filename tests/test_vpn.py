@@ -1589,22 +1589,8 @@ class UnsafeStorageLaunchTests(ModeCase):
 
 
 def deny_subdirectories(test, directory):
-    """Deny the current user FILE_ADD_SUBDIRECTORY on one fixture directory (Windows), until the test's cleanup.
-
-    The cleanup is registered before anything is asserted, so the deny entry is removed even when the
-    test fails; it then checks that the directory's owner and ACEs are exactly what they were.
-    """
-    user, before = ws.current_user_sid(), ws.security_descriptor_sddl(directory)
-    fixture_paths.icacls(directory, "/deny", f"*{user}:(AD)")
-
-    def allow():
-        fixture_paths.icacls(directory, "/remove:d", f"*{user}")
-        restored, original = (ws._descriptor_from_sddl(sddl) for sddl in (ws.security_descriptor_sddl(directory), before))
-        test.assertEqual((restored.owner, restored.aces), (original.owner, original.aces), "DACL was not restored")
-    test.addCleanup(allow)
-    after = ws.security_descriptor_sddl(directory)
-    test.assertEqual(ws._descriptor_from_sddl(after).aces[0], ws.Ace(ws.ACCESS_DENIED_ACE_TYPE, 0, 0x4, user),
-                     f"deny ACE not first or not as expected; DACL before {before}, after {after}")
+    """Deny the current user FILE_ADD_SUBDIRECTORY until test cleanup."""
+    fixture_paths.deny_fixture_access(test, directory, 0x4)
 
 
 DENIED = r"could not be created: Windows denied access \(error 5\)\. .*does not change permissions"

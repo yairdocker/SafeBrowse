@@ -181,9 +181,9 @@ class NativeCommandLineTests(unittest.TestCase):
         empty.mkdir()
         cls.tools = cls.base / 'tools with spaces \u00f1 \u65e5\u672c'
         cls.tools.mkdir()
-        system = os.path.join(os.environ['SystemRoot'], 'System32')
         cls.env = {key: value for key, value in os.environ.items() if not key.startswith(('DOCKER_', 'COMPOSE_'))}
-        cls.env.update(PATH=os.pathsep.join([str(empty), system]), SAFEBROWSE_PYTHON=sys.executable)
+        # Hosted Windows can have Docker in System32. Only the empty directory belongs on PATH.
+        cls.env.update(PATH=str(empty), SAFEBROWSE_PYTHON=sys.executable)
 
     def python(self, *args, **env):
         return subprocess.run([sys.executable, str(self.root / 'scripts/safebrowse.py'), *args], cwd=str(self.elsewhere),
@@ -252,7 +252,7 @@ class NativeCommandLineTests(unittest.TestCase):
         system = os.path.join(os.environ['SystemRoot'], 'System32')
         shutil.copyfile(os.path.join(system, 'whoami.exe'), self.tools / 'docker.exe')
         self.addCleanup((self.tools / 'docker.exe').unlink)
-        path = os.pathsep.join(['', '.', 'relative', str(self.tools), system])
+        path = os.pathsep.join(['', '.', 'relative', str(self.tools)])
         for invoke in (self.python, self.wrapper):
             for args in (('stop',), ('logs',), ('verify',)):
                 with self.subTest(command=invoke.__name__, args=args):
@@ -356,23 +356,22 @@ class WorkflowExitStatusTests(unittest.TestCase):
         self.assertNotIn('SAFEBROWSE_VPN_DIAGNOSTICS_DIR', text.split('\n  integration:\n', 1)[0])
 
     @unittest.skipUnless(on_path('pwsh'), 'needs PowerShell 7 (pwsh) to run the step as GitHub does')
-    def test_a_failing_first_command_fails_the_windows_step_as_github_runs_it(self):
-        name, body = next(step for step in pwsh_steps() if step[0].startswith('Offline failure-path regressions'))
+    def test_a_failing_windows_harness_fails_the_windows_step_as_github_runs_it(self):
+        _, body = next(step for step in pwsh_steps() if step[0].startswith('Offline failure-path regressions'))
         script = '\n'.join(body)
-        self.assertIn("sys.platform == 'win32'", script)
-        # As on a runner whose interpreter is not native CPython: the assertion fails; a later command succeeds.
-        script = script.replace("sys.platform == 'win32'", "sys.platform == 'forced-failure'")
-        script = script.replace('python -m unittest discover -s tests -v', 'python -c "pass"')
+        worker = '.github/scripts/windows-offline.ps1'
+        self.assertIn(f'& {worker}', script)
         sys.path[:0] = [str(ROOT / 'tests')]
         import fixture_paths
         with fixture_paths.TemporaryDirectory() as directory:   # private on Windows: a script is run from it
+            failed = Path(directory, 'worker.ps1')
+            failed.write_text('exit 17\n', encoding='utf-8')
             path = Path(directory, 'step.ps1')
-            path.write_text(f"function python {{ & '{sys.executable}' @args }}\n$ErrorActionPreference = 'stop'\n"
-                            f"{script}\nif ((Test-Path -LiteralPath variable:\\LASTEXITCODE)) {{ exit $LASTEXITCODE }}\n",
-                            encoding='utf-8', newline='\n')
-            result = subprocess.run([on_path('pwsh'), '-NoProfile', '-NonInteractive', '-command', f". '{path}'"],
+            script = script.replace(worker, "'" + str(failed).replace("'", "''") + "'")
+            path.write_text(f"$ErrorActionPreference = 'stop'\n{script}\nexit 0\n", encoding='utf-8')
+            result = subprocess.run([on_path('pwsh'), '-NoProfile', '-NonInteractive', '-File', str(path)],
                                     capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
-        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, 17, result.stdout + result.stderr)
 
 
 if __name__ == '__main__':
