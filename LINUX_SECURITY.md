@@ -18,7 +18,7 @@ Measurements below refer to macOS with Docker Desktop unless a Linux host is nam
 | GitHub-hosted `ubuntu-24.04`, Ubuntu 24.04.5 LTS, x86_64, kernel 7.0.0-1017-azure, Docker Engine 28.0.4, Compose 2.38.2 | **Passed on 2026-11-21** | Offline tests on Python 3.12.16 and 3.14.10, both direct-mode suites, the controlled-peer VPN suite and the host baseline passed. [Hosted run](#the-hosted-runner-run) |
 | Other amd64 hosts | **NOT VERIFIED** | The recorded amd64 measurements cover the stock guest and the hosted Ubuntu runner listed above. |
 | Rootless Docker; launching as root or with `sudo` | Refused | See *Unsupported configurations*. |
-| Windows 11 x64, Docker Desktop with WSL 2 backend | Provisional | Earlier candidates ran on one machine. [Windows results and verification](WINDOWS_WORK.md) |
+| Windows 11 x64, Docker Desktop 4.99.0 with WSL 2 and Linux containers | **Verified on Box01** | Readiness, offline, smoke, direct, launcher and controlled-peer VPN suites passed on `cd06a3c`. [Box01 results](WINDOWS_WORK.md#box01-verification) |
 | Running from inside WSL 2, other Linux distributions, SELinux hosts | Outside this phase | Untested configurations. On a Linux daemon without AppArmor the verifier reports an inconclusive result. |
 
 ## Stock Ubuntu 24.04 arm64
@@ -482,9 +482,9 @@ left as installed, and recorded here with the output of
    top of this file.
 
 **Passed on stock Ubuntu 24.04 arm64 and x86_64** on the revisions recorded
-above. Both installations also passed the controlled-peer VPN suite. Rerun the
-same checks on the Windows integration candidate before counting that
-revision as verified. [Live Mullvad verification](VPN_SECURITY.md#live-mullvad-verification)
+above. Both architectures also passed the full gate and the controlled-peer
+VPN suite at `b79b06d`, whose source tree matches merge `cd06a3c`.
+[PR #7 verification](https://github.com/yairdocker/SafeBrowse/pull/7) · [x86_64 run](https://github.com/yairdocker/SafeBrowse/actions/runs/46255004150/attempts/2)
 [Stock arm64 results](#stock-ubuntu-2404-arm64) · [Stock x86_64 results](#stock-ubuntu-2404-x86_64)
 
 ## Sources

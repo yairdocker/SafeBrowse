@@ -17,9 +17,10 @@ you open at `https://127.0.0.1:3011/`. Audio works, so video plays with sound.
 Supported on **macOS + Docker Desktop (Apple Silicon)** and on the tested
 **stock Ubuntu 24.04 arm64 and x86_64** configurations with rootful Docker.
 Direct and VPN mode passed on both stock guests and on GitHub-hosted Ubuntu 24.04 x86_64.
-**Windows 11 x64** with Docker Desktop’s WSL 2 backend is a provisional target.
-Earlier candidates passed on one machine. See [Windows](#windows) for setup and
-the remaining checks. Run the launcher from Windows itself.
+**Windows 11 x64** support is verified on Box01 with Docker Desktop 4.99.0,
+the WSL 2 backend and Linux containers. Run the launcher from Windows itself.
+[Windows setup](#windows) · [Box01 results](WINDOWS_WORK.md#box01-verification)
+
 [Hosted run](https://github.com/yairdocker/SafeBrowse/actions/runs/44850697203) ·
 [Stock arm64 gate](LINUX_SECURITY.md#stock-ubuntu-2404-arm64) ·
 [Stock x86_64 gate](LINUX_SECURITY.md#stock-ubuntu-2404-x86_64)
@@ -128,9 +129,9 @@ alone is capped at 4 GB. `run.sh` warns you if it's lower.
 Run the shared launcher with native 64-bit CPython 3.12 or newer on Windows 11
 x64 (build 22000 or later). Use Docker Desktop in Linux-container mode with the
 WSL 2 backend and an ordinary, non-elevated PowerShell session. The optional
-`safebrowse.ps1` wrapper requires PowerShell 7.3 or newer. The
-[Windows evidence and verification guide](WINDOWS_WORK.md) records earlier
-candidate results and the checks needed for this revision.
+`safebrowse.ps1` wrapper requires PowerShell 7.3 or newer. Box01 passed the
+full Windows suite with native CPython 3.13.17.
+[Tested configuration and results](WINDOWS_WORK.md#box01-verification)
 
 ### Private checkout
 
@@ -149,7 +150,7 @@ icacls $dir /inheritance:r /grant:r "*$($sid):(OI)(CI)F" "*S-1-5-18:(OI)(CI)F"
 if ($LASTEXITCODE -ne 0) { throw "Could not protect the checkout directory." }
 ```
 
-Use that directory for your checkout of the Windows candidate. Git’s
+Use that directory for your SafeBrowse checkout. Git’s
 `.gitattributes` keeps the Linux container inputs in LF format. From the
 checkout, select Docker Desktop’s local context for this PowerShell session and
 run the checker.
@@ -525,8 +526,8 @@ unproven. [Capture diagnostics](VPN_SECURITY.md#capture-diagnostics)
 GitHub Actions runs the offline suite on Ubuntu 24.04 and Windows Server 2025
 with Python 3.12 and 3.14. The Windows job runs native Python without Docker
 Desktop. Docker Desktop verification requires the Windows smoke test and the
-three suites in a Windows 11 session.
-[Windows verification guide](WINDOWS_WORK.md#verify-a-candidate)
+three suites in a Windows 11 session. All four passed on Box01.
+[Box01 results](WINDOWS_WORK.md#box01-verification) · [Verification guide](WINDOWS_WORK.md#verify-a-candidate)
 
 The Ubuntu integration job runs all three suites with Python 3.12 and requires
 the documented Linux host baseline. It uploads the VPN capture diagnostics as
@@ -597,8 +598,8 @@ know you don't.
   Both stock Ubuntu configurations passed the gate with their default security settings.
   [Linux release evidence](LINUX_SECURITY.md#release-gate-for-native-linux)
 - **VPN tests use a controlled WireGuard peer.** They passed on macOS, hosted
-  Ubuntu x86_64 and stock Ubuntu arm64 and x86_64. A prior Windows candidate
-  also passed on one Windows 11 x64 host. Live Mullvad testing is pending.
+  Ubuntu x86_64, stock Ubuntu arm64 and x86_64, and Windows 11 x64 on Box01.
+  Live Mullvad testing is pending.
   Sites see the VPN server’s address, and the provider sees the gateway’s destinations.
   [VPN evidence and limits](VPN_SECURITY.md#observed-results)
 - **The seccomp profile is wider than Docker's default.** It additionally lets

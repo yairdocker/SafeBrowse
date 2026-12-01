@@ -15,7 +15,7 @@ they were measured in the environment named in [Observed results](#observed-resu
 | VPN mode on GitHub-hosted Ubuntu 24.04 (x86_64), against a controlled peer | All 162 VPN checks passed on 21 November 2026. [Hosted evidence](#on-a-github-hosted-linux-runner) |
 | VPN mode on stock Ubuntu 24.04 arm64, against a controlled peer | All 162 VPN checks passed on 21 November 2026. [Stock-host evidence](#on-stock-ubuntu-2404-arm64) |
 | VPN mode on stock Ubuntu 24.04 x86_64, against a controlled peer | All 162 VPN checks passed on 22 November 2026 (Melbourne). [Stock x86_64 evidence](#on-stock-ubuntu-2404-x86_64) |
-| Windows 11 x64 + Docker Desktop WSL 2, against a controlled peer | Provisional. Earlier candidates passed on one machine. [Windows evidence](WINDOWS_WORK.md#previous-test-results) |
+| Windows 11 x64 + Docker Desktop 4.99.0 with WSL 2, against a controlled peer | 180 checks passed on Box01 on 1 December 2026. [Box01 results](WINDOWS_WORK.md#box01-verification) |
 | Direct mode | Default |
 
 The tested stock Ubuntu 24.04 arm64 and x86_64 configurations passed the native
@@ -54,7 +54,7 @@ Linux release gate. [Host baselines and suite results](LINUX_SECURITY.md#release
 ./run.sh --vpn mullvad --vpn-config ~/mullvad/se-got-wg-001.conf --url https://example.com/
 ```
 
-For a Windows candidate, use native Windows Python from the private
+On Windows, use native Windows Python from the private
 checkout described in the [Windows setup](README.md#windows).
 
 ```powershell
@@ -280,13 +280,14 @@ request for an IPv6 destination fails and no packet leaves.
 - **The browser container's resolver** is Docker's embedded one, needed to find
   `gateway`. In both modes the browser is created with `dns: 127.0.0.1`, which
   makes its own loopback address the only server that resolver may pass any
-  other name on to. On Docker Desktop (Engine 29.9.2), hosted Ubuntu (28.0.4)
-  and stock Ubuntu arm64 and x86_64 (29.1.3), `gateway` resolved, Docker's resolver refused
-  external names, and the capture saw no browser DNS packets outside loopback. A control container
-  on the same internal network, given a resolver on that network, forwarded
-  its queries there. `./verify.sh` checks the restriction and the behaviour
-  separately and passes only when it confirms both. Other Engine versions
-  remain unverified. [Verification](README.md#verification)
+  other name on to. On macOS Docker Desktop (Engine 29.9.2), Windows Docker
+  Desktop on Box01 (29.9.3), hosted Ubuntu (28.0.4) and stock Ubuntu arm64 and
+  x86_64 (29.1.3), `gateway` resolved, Docker's resolver refused external
+  names, and the capture saw no browser DNS packets outside loopback. A
+  control container on the same internal network, given a resolver on that
+  network, forwarded its queries there. `./verify.sh` checks the restriction
+  and the behaviour separately and passes only when it confirms both. Other
+  Engine versions remain unverified. [Verification](README.md#verification)
 - **Inside the VPN namespace** Docker's resolver is blocked (above).
 - Your file's `DNS =` line is recognised and not used: the gateway keeps its own
   filtering resolvers. The launcher says so.
@@ -613,6 +614,14 @@ The route-loss pcap has SHA-256
 `7379d793e03696083cda6edbafcb4824c8ebb652169cadb3e9df43a59f078131`.
 [Raw captures and manifests](https://github.com/yairdocker/SafeBrowse/actions/runs/44922273486/artifacts/14714592739)
 
+### On Windows 11 x64
+
+On 1 December 2026, merge `cd06a3c` passed 180 controlled-peer WireGuard
+checks on Box01 with Docker Desktop 4.99.0 and WSL 2. Route loss blocked fresh
+requests. Fresh requests succeeded after restoration. All 11 capture windows
+had their expected verdicts, including the deliberate-leak control.
+[Box01 configuration and results](WINDOWS_WORK.md#box01-verification)
+
 ### Capture diagnostics
 
 `tests/integration_vpn.py` keeps a separate capture, a *window*, for each
@@ -725,12 +734,6 @@ control rejected. A leak injected on purpose into a temporary copy of the suite
 was reported packet by packet, with the capture and the fixture's state kept,
 before that copy failed as it should.
 
-Earlier Windows candidates used a controlled WireGuard peer on one Windows
-11 x64 host with Docker Desktop's WSL 2 backend. One candidate passed the
-full VPN suite. A later candidate passed the targeted capture-export VPN
-run. These results apply to the revisions tested.
-[Windows evidence](WINDOWS_WORK.md#previous-test-results)
-
 ## Not verified
 
 - Live use with a real Mullvad account, server and export.
@@ -739,11 +742,11 @@ run. These results apply to the revisions tested.
   including kernel WireGuard availability and Gluetun's ability to read the
   mode-0600 configuration through a bind mount.
 - Docker's embedded-resolver behaviour, including how it treats `dns: 127.0.0.1`,
-  outside the tested Engine 29.9.2 (Docker Desktop), 28.0.4 (hosted Ubuntu)
-  and 29.1.3 (stock Ubuntu arm64 and x86_64) configurations.
-- Storage ownership and permission checks on hosts outside macOS, hosted
-  Ubuntu x86_64 and stock Ubuntu arm64 and x86_64. The fallback for systems without
-  directory-relative file operations has only been exercised in simulation.
+  outside the [tested Docker Engine configurations](#dns).
+- Storage ownership and permission checks on hosts outside the tested macOS,
+  Box01, hosted Ubuntu x86_64 and stock Ubuntu arm64 and x86_64 configurations.
+  The fallback for systems without directory-relative file operations has
+  only been exercised in simulation.
 - `--fresh` after a real checkout rename, and the reporting of generated
   configuration kept after a failed launch. Both were exercised offline against
   a simulated Docker only.
