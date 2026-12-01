@@ -11,6 +11,7 @@ they were measured in the environment named in [Observed results](#observed-resu
 | | State |
 |---|---|
 | VPN mode on macOS + Docker Desktop, against a controlled WireGuard peer | observed |
+| VPN mode with Proton VPN Free on Apple Silicon macOS and Windows 11 x64 | 65 SafeBrowse checks and a live proxied HTTPS request passed on each host. [Live Proton verification](#live-proton-verification) |
 | VPN mode against a real Mullvad server | **NOT VERIFIED**. [Live verification procedure](#live-mullvad-verification) |
 | VPN mode on GitHub-hosted Ubuntu 24.04 (x86_64), against a controlled peer | All 162 VPN checks passed on 21 November 2026. [Hosted evidence](#on-a-github-hosted-linux-runner) |
 | VPN mode on stock Ubuntu 24.04 arm64, against a controlled peer | All 162 VPN checks passed on 21 November 2026. [Stock-host evidence](#on-stock-ubuntu-2404-arm64) |
@@ -68,6 +69,43 @@ issues and command lines.
 Each file names one server. SafeBrowse connects to that literal address and
 never looks servers up, picks one, or switches. To use another server, export
 another file and start a fresh session with it.
+
+## Proton VPN Free
+
+1. In your Proton VPN account, open Downloads and find WireGuard configuration.
+   Choose GNU/Linux for the Linux containers on both macOS and Windows. Select
+   one free server, create the profile and download its `.conf` file.
+   [Proton WireGuard export instructions](https://protonvpn.com/support/wireguard-configurations)
+2. Keep the export outside the checkout. Use `chmod 600` on macOS or restrict
+   access to your account and trusted system accounts on Windows.
+   Pass the file path to SafeBrowse. The `.env` file is for the SafeBrowse
+   desktop login. Keep the Proton export and account credentials out of Git.
+3. Use the launch command below on macOS, or the PowerShell command above with
+   `$Config` set to your Proton export. `mullvad` is the existing CLI name for
+   VPN mode. The export determines which server SafeBrowse connects to.
+
+```bash
+./run.sh --vpn mullvad --vpn-config ~/vpn/proton.conf
+```
+
+Use a separate export per machine and run one connection at a time on Proton
+Free. To replace a key, revoke its profile in Proton, create a new export and add
+`--fresh` to the launch command. This discards the current Firefox profile.
+[Proton Free plan limits](https://protonvpn.com/support/proton-vpn-plans)
+
+### Live Proton verification
+
+On 1 December 2026 (Melbourne), both hosts launched with a Proton VPN Free
+WireGuard export. The live firewall matched the Proton endpoint in each export,
+and an HTTPS request from the browser container through the SafeBrowse proxy
+reached Proton's IP check.
+
+| Host | Result |
+|---|---|
+| Apple Silicon macOS with Docker Desktop | All 65 checks passed after replacing the Mac WireGuard key and starting a fresh session. |
+| Box01, Windows 11 x64 with Docker Desktop 4.99.0 and WSL 2 | All 13 Windows readiness checks and all 65 SafeBrowse checks passed. The disposable session and its test credentials were removed. |
+
+The controlled-peer suites below cover route loss, packet capture and recovery.
 
 ## Commands
 
