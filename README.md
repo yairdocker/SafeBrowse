@@ -7,9 +7,8 @@ with a fresh Firefox profile. Stopping the session discards that profile; this
 is not an anonymity service or a secure-erasure tool.
 
 Optionally, the gateway can reach the internet **only through a WireGuard
-tunnel** (initially: a configuration exported from Mullvad), without touching
-the rest of your computer's networking. See [VPN_SECURITY.md](VPN_SECURITY.md).
-The default remains a direct connection.
+tunnel** while the rest of your computer uses its usual connection. Direct mode
+is the default. [Proton VPN Free setup and verification](VPN_SECURITY.md#proton-vpn-free)
 
 No X11, no XQuartz, no GPU passthrough — the container ships a remote desktop
 you open at `https://127.0.0.1:3011/`. Audio works, so video plays with sound.
